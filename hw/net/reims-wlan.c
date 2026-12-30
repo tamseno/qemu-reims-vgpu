@@ -100,6 +100,7 @@
 #include "system/memory.h"
 #include "system/memory_cached.h"
 #include "system/runstate.h"
+#include "system/whpx.h"
 #include <reims_vgpu.h>
 #include <reims_wlan_wire.h>
 
@@ -178,6 +179,11 @@ struct ReimsWlanState {
 
     MemoryRegion bar;
     MemoryRegion registers;
+    MemoryRegion doorbell;
+    MemoryRegion awdl_doorbell;
+    /* The device remains alive across a BAR lookup even after unplug. */
+    QemuMutex doorbell_lock;
+    QEMUBH *doorbell_work;
     NICState *nic;
     NICConf conf;
     QEMUBH *work;
@@ -1114,6 +1120,61 @@ static void reims_wlan_write(void *opaque, hwaddr addr, uint64_t value,
     }
 }
 
+/*
+ * A WHPX doorbell can arrive while the main thread handles the previous
+ * batch under the BQL. It carries no index and the same bottom half checks
+ * all rings. Only schedule that bottom half here. Queue contents, control
+ * registers and link changes still belong to the BQL.
+ *
+ * A vCPU can hold an old FlatView across device removal. Protect the
+ * published work pointer from lookup through schedule, and withdraw it
+ * before deleting the bottom half. Never take the BQL while holding this
+ * lock. Keep rejecting the device's own recursive DMA under the BQL.
+ */
+static MemTxResult reims_wlan_ring(void *opaque, hwaddr addr, uint64_t data,
+                                   unsigned size, MemTxAttrs attrs)
+{
+    ReimsWlanState *s = opaque;
+
+    if (bql_locked() && DEVICE(s)->mem_reentrancy_guard.engaged_in_io) {
+        return MEMTX_ACCESS_ERROR;
+    }
+    QEMU_LOCK_GUARD(&s->doorbell_lock);
+    if (s->doorbell_work) {
+        qemu_bh_schedule(s->doorbell_work);
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult reims_wlan_read_doorbell(void *opaque, hwaddr addr,
+                                            uint64_t *data, unsigned size,
+                                            MemTxAttrs attrs)
+{
+    ReimsWlanState *s = opaque;
+
+    if (bql_locked() && DEVICE(s)->mem_reentrancy_guard.engaged_in_io) {
+        return MEMTX_ACCESS_ERROR;
+    }
+    *data = 0;
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps reims_wlan_doorbell_ops = {
+    .read_with_attrs = reims_wlan_read_doorbell,
+    .write_with_attrs = reims_wlan_ring,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void reims_wlan_add_doorbell(ReimsWlanState *s, MemoryRegion *mr,
+                                    hwaddr offset, const char *name)
+{
+    memory_region_init_io(mr, OBJECT(s), &reims_wlan_doorbell_ops, s, name, 4);
+    memory_region_enable_lockless_io(mr);
+    memory_region_add_subregion(&s->registers, offset, mr);
+}
+
 static const MemoryRegionOps reims_wlan_ops = {
     .read = reims_wlan_read,
     .write = reims_wlan_write,
@@ -1198,6 +1259,9 @@ static void reims_wlan_exit(PCIDevice *dev)
 {
     ReimsWlanState *s = REIMS_WLAN(dev);
 
+    qemu_mutex_lock(&s->doorbell_lock);
+    s->doorbell_work = NULL;
+    qemu_mutex_unlock(&s->doorbell_lock);
     reims_wlan_drop_awdl(s, RWL_STATUS_STOPPED);
     if (s->nic) {
         reims_wlan_drop_rings(s, RWL_STATUS_STOPPED);
@@ -1276,6 +1340,12 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
     memory_region_init(&s->bar, OBJECT(s), "reims-wlan", RWL_BAR_SIZE);
     memory_region_init_io(&s->registers, OBJECT(s), &reims_wlan_ops, s,
                           "reims-wlan-registers", RWL_MSIX_TABLE);
+    if (whpx_enabled()) {
+        reims_wlan_add_doorbell(s, &s->doorbell, RWL_REG_DOORBELL,
+                                "reims-wlan-doorbell");
+        reims_wlan_add_doorbell(s, &s->awdl_doorbell, RWL_REG_AWDL_DOORBELL,
+                                "reims-wlan-awdl-doorbell");
+    }
     memory_region_add_subregion(&s->bar, 0, &s->registers);
     if (msix_init(dev, 1, &s->bar, REIMS_WLAN_BAR, RWL_MSIX_TABLE, &s->bar,
                   REIMS_WLAN_BAR, RWL_MSIX_PENDING, 0, errp) < 0) {
@@ -1343,6 +1413,9 @@ static void reims_wlan_realize(PCIDevice *dev, Error **errp)
                           &qdev->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
     s->vm_state = qemu_add_vm_change_state_handler(reims_wlan_vm_state, s);
+    qemu_mutex_lock(&s->doorbell_lock);
+    s->doorbell_work = s->work;
+    qemu_mutex_unlock(&s->doorbell_lock);
     return;
 
 fail:
@@ -1411,6 +1484,7 @@ static void reims_wlan_instance_init(Object *obj)
 {
     ReimsWlanState *s = REIMS_WLAN(obj);
 
+    qemu_mutex_init(&s->doorbell_lock);
     PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
     s->wifi = (ReimsWlanSide) {
         .device = s,
@@ -1428,6 +1502,7 @@ static void reims_wlan_instance_init(Object *obj)
 
 static void reims_wlan_instance_finalize(Object *obj)
 {
+    qemu_mutex_destroy(&REIMS_WLAN(obj)->doorbell_lock);
     g_free(REIMS_WLAN(obj)->networks);
 }
 
