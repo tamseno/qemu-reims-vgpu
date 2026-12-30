@@ -37,8 +37,10 @@ tests = {
   # hw/block/read-ahead-pace.h
   'test-read-ahead-pace': [],
   # all code tested by test-rootstock-ahead is inside
-  # accel/rootstock/ahead-room.h
+  # accel/rootstock/ahead-room.h and ahead-pace.h
   'test-rootstock-ahead': [],
+  # and by test-rootstock-around inside accel/rootstock/read-around.h
+  'test-rootstock-around': [],
   # and by test-rootstock-pages inside accel/rootstock/next-block.h
   'test-rootstock-pages': [],
   # and by test-rootstock-lines inside accel/rootstock/lines.h
@@ -102,6 +104,12 @@ endif
 # all code tested by test-rootstock-whole is inside accel/rootstock/whole.c
 if host_os == 'linux' and cpu == 'x86_64'
   tests += {'test-rootstock-whole': []}
+endif
+
+# all code tested by test-rootstock-store-windows is inside
+# accel/rootstock/store-windows.c
+if host_os == 'windows' and cpu == 'x86_64'
+  tests += {'test-rootstock-store-windows': []}
 endif
 
 # util/qemu-thread-posix.c asks for a stack size on macOS alone

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Nobody else is to wait for a large page: the accelerator takes some for the
-monitor's heap at the start, and never has the kernel move what is in use.
+monitor's heap at the start, and never has the kernel move what is in use. Nor
+does it hold the lock of the process's memory while the kernel looks for one, as
+MADV_POPULATE_WRITE does: one write takes it.
 
   pages.py PAGES.SO FOLDER QEMU'S COMMAND
 
@@ -20,6 +22,7 @@ import threading
 
 import child
 
+MINCORE = 0                     # as a line of pages.c: 1 if all is there
 DONTFORK, HUGEPAGE, NOHUGEPAGE, POPULATE_WRITE, COLLAPSE = 10, 14, 15, 23, 25
 BLOCK = 2 << 20
 LOW = 0xfe000000                # all of the monitor's memory
@@ -39,10 +42,10 @@ def asked(preload, command, taken=None, defrag=None):
     asks, said, ran = [], [], False
     for line in qemu.stderr:
         said.append(line)
-        if found := re.match(r"madvise (\d+) 0x(\w+) 0x(\w+) \d+: (-?\d+)",
-                             line):
-            asks.append((int(found[1]), int(found[2], 16), int(found[3], 16),
-                         int(found[4])))
+        if found := re.match(r"(?:madvise (\d+)|mincore) 0x(\w+) 0x(\w+) \d+: "
+                             r"(-?\d+)", line):
+            asks.append((int(found[1] or MINCORE), int(found[2], 16),
+                         int(found[3], 16), int(found[4])))
         ran |= "all tests passed" in line
     limit.cancel()
     qemu.kill()
@@ -53,6 +56,14 @@ def asked(preload, command, taken=None, defrag=None):
     return [a for a in asks if begin <= a[1] < begin + LOW]
 
 
+def free_blocks():
+    """How many pieces of 2 MiB this host has free, above the lowest 16 MiB"""
+    with open("/proc/buddyinfo") as f:
+        zones = [line.split("zone")[1].split() for line in f]
+    return sum(int(n) << order for zone in zones if zone[0] != "DMA"
+               for order, n in enumerate(zone[10:]))
+
+
 def main():
     preload, folder, command = sys.argv[1], sys.argv[2], sys.argv[3:]
 
@@ -60,10 +71,14 @@ def main():
         asks = asked(preload, command, taken)
         done = 0
         for ask, then in zip(asks, asks[1:] + [(0, 0, 0, 0)]):
-            assert ask[0] != COLLAPSE, ask
+            assert ask[0] not in (COLLAPSE, POPULATE_WRITE), ask
             if ask[0] == HUGEPAGE and ask[2] == BLOCK:
-                assert then[:3] == (POPULATE_WRITE,) + ask[1:3], (ask, then)
-                done += then[3] == 0
+                assert then[:3] == (MINCORE,) + ask[1:3], (ask, then)
+                done += then[3]
+        if taken is None and not done and free_blocks() < 64:
+            print("large pages: not tried with this host's own, it has hardly "
+                  "any free piece of 2 MiB")
+            continue
         assert done == taken if taken is not None else done > 0, done
         print(f"large pages: {done} blocks taken, and nothing moved")
 

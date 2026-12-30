@@ -29,6 +29,7 @@
 #include <sys/utsname.h>
 #include <linux/kvm.h>
 
+#include "qemu/bitmap.h"
 #include "qemu/cutils.h"
 #include "qemu/datadir.h"
 #include "qemu/error-report.h"
@@ -52,6 +53,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/intc/arm_gic_common.h"
 #include "hw/intc/arm_gicv2m.h"
+#include "hw/intc/arm_gicv3_common.h"
 #include "block/block_int.h"
 #include "migration/misc.h"
 #include "migration/vmstate.h"
@@ -65,11 +67,13 @@
 #include "system/stats.h"
 #include "system/system.h"
 #include "ahead-room.h"
+#include "guest-cpus.h"
+#include "host.h"
 #include "lines.h"
 #include "log-later.h"
 #include "monitor_abi.h"
 #include "next-block.h"
-#include "whole.h"
+#include "read-around.h"
 
 /*
  * The monitor's own memory, one mapping at guest-physical 0. The pages the
@@ -110,6 +114,8 @@ QEMU_BUILD_BUG_ON(LOW_SIZE > MONITOR_LOW_END);
 #define X86_EFER_LME (1ULL << 8)
 #define X86_EFER_LMA (1ULL << 10)
 #define X86_EFER_NXE (1ULL << 11)
+
+#define X86_FLAGS_IF (1ULL << 9)
 
 #define X86_APIC_BASE 0xfee00000ULL
 /* Of Hyper-V's interface: add_flush_call() */
@@ -159,6 +165,12 @@ typedef struct SavedState {
     uint64_t end;               /* SAVED_END, behind all else */
 } SavedState;
 
+/* What a thread has read, until a thread frees it: spend() */
+typedef struct FetchBuffer {
+    QSLIST_ENTRY(FetchBuffer) next;
+    uint8_t bytes[];
+} FetchBuffer;
+
 /* A part of the translation file that a thread reads for the monitor */
 typedef struct Fetch {
     uint64_t at, len;
@@ -166,7 +178,7 @@ typedef struct Fetch {
         state;
     bool stale;                 /* the file was written there meanwhile */
     int64_t when;               /* it was asked for or done; microseconds */
-    uint8_t *buffer;            /* what it has read, if FETCH_DONE */
+    FetchBuffer *buffer;        /* what it has read, if FETCH_DONE */
 } Fetch;
 
 /* What is wanted beyond that is wanted again soon, if it still is then. */
@@ -210,6 +222,7 @@ struct RootstockState {
     bool told_small;
 
     struct OwnCPU *own;
+    AccelCPUState *watched[MONITOR_MAX_CPUS]; /* atomic: those with a thread */
 
     SysBusDevice *gic;          /* it stands for the monitor's */
     unsigned int spis;
@@ -223,7 +236,6 @@ struct RootstockState {
     uint64_t store_limit;       /* as the user gave it, or 0 */
     int store_fd;               /* -1: none */
     uint64_t store_size;
-    uint8_t *store_look;        /* all_in_memory() asks about it, or NULL */
     QemuMutex store_lock;       /* of the fields below */
     QemuCond store_cond;
     MonitorItem items[MONITOR_ITEMS]; /* the list that is done now */
@@ -239,11 +251,15 @@ struct RootstockState {
     int store_call;             /* an eventfd for MONITOR_CALL_SAVE */
     bool store_held;            /* no more lists: the machine stands */
     bool writes;                /* the thread for lists is at one */
-    enum { READ_NOWAIT, READ_LOOKS, READ_BLIND } at_once;
-    QemuMutex fetch_lock;       /* of these */
+    /* How a vCPU reads what the host has in memory */
+    enum { READ_BLIND, READ_NOWAIT, READ_LOOKS } at_once;
+    uint8_t *store_look;        /* for READ_LOOKS: all_in_memory() */
+    QSLIST_HEAD(, FetchBuffer) spent; /* atomic: to be freed */
+    QemuMutex fetch_lock;       /* of these. A vCPU never waits for it. */
     QemuCond fetch_cond;        /* there is something to fetch */
     Fetch fetches[FETCHES];
     bool fetch_failed;          /* and the user was told of it */
+    unsigned long *around;      /* atomic bits: the blocks read before */
 
     /* Under the BQL, but for `park_over`, which vCPUs look at without it */
     unsigned int parking;       /* vCPUs that are still on their way */
@@ -253,6 +269,10 @@ struct RootstockState {
     QemuCond park_cond;
     uint32_t parks;             /* the last park's number; never 0 */
     int64_t park_failed;        /* when a vCPU last was too late; ms, or 0 */
+    QEMUBH *widen;              /* asked for by the monitor: widen() */
+    bool wants_wide;            /* and not done yet; atomic */
+    uint32_t wide;              /* what this monitor was started with */
+    unsigned int not_wide;      /* so often it could not be done */
 
     SavedState *saved;          /* on its way out or in */
     bool loads;                 /* the machine is one that was saved */
@@ -261,6 +281,9 @@ struct RootstockState {
     bool tied;                  /* a saved memory goes with the disks as is */
     bool saving;                /* a migration is under way */
     bool ran;                   /* and the machine has run in it */
+    bool looks;                 /* the monitor only looks at a saved machine */
+    bool looked;                /* atomic: it has, or can't */
+    bool fits;                  /* and the machine can go on from it */
     /* The guest's counter, while the machine does and the host sleeps */
     bool can_stand;             /* on Linux 5.16 or later */
     bool stands_anyway;         /* whether or not the guest sets its clock */
@@ -274,6 +297,7 @@ struct RootstockState {
     QemuMutex log_lock;         /* of the fields below */
     uint64_t log_seen;
     GString *log_line;          /* the line that has begun */
+    GString *log_last;          /* the one before it */
 };
 
 OBJECT_DECLARE_SIMPLE_TYPE(RootstockState, ROOTSTOCK_ACCEL)
@@ -296,6 +320,12 @@ struct AccelCPUState {
     /* Of its last time in the guest, for may_have_slept() */
     bool signalled;
     uint64_t left;              /* the host's counter */
+    /* For watch_thread(), which asks where the vCPU is and waits for it */
+    pthread_t thread;
+    clockid_t used;             /* the thread's own time */
+    int schedstat;              /* that, and how long it waited for a CPU */
+    bool look;                  /* atomic: it is asked, and has not answered */
+    uint64_t rip, rsp, flags;   /* the answer */
 };
 
 /*
@@ -323,7 +353,6 @@ static RootstockState *rs;
 static uint64_t host_memory(void);
 static uint64_t monitor_memory(uint64_t guest);
 static uint64_t monitor_heap_end(uint64_t size);
-static uint64_t store_pages(void);
 static void own_hold(void);
 static void own_release(void);
 
@@ -981,6 +1010,7 @@ static void read_ahead(uint64_t at, uint64_t end, unsigned int start,
             }
             n = MIN(n, rs->ahead_limit - rs->ahead_read);
         }
+        around_seen(rs->around, at, at + n);
         here = MIN(MAX(in_memory(at, n), 0), n);
         if (here < n) {
             posix_fadvise(rs->store_fd, at, n, POSIX_FADV_WILLNEED);
@@ -1132,11 +1162,61 @@ static bool item_do(const MonitorItem *item)
  * host's kernel.
  *
  * What is to be read the vCPU reads by itself, on its own thread, if the host
- * has it in memory. That takes a microsecond or two, and waking a thread much
- * longer on a busy host. What has to come from the disk a thread reads into a
- * buffer of its own, and the vCPU asks again later and takes it from there. So
- * nobody but a vCPU in its call ever writes to the monitor's memory.
+ * has it in memory and its file system can read without waiting. That takes some
+ * microseconds, and waking a thread much longer on a busy host. All else a
+ * thread reads into a buffer of its own, and the vCPU asks again later and takes
+ * it from there. So nobody but a vCPU in its call ever writes to the monitor's
+ * memory.
+ *
+ * In that call the vCPU takes no interrupts, so nothing there may wait: not for
+ * the disk or the file system, nor for a lock that another thread may hold as it
+ * loses its CPU, nor for the one of the process's memory, which asking by
+ * mincore() or freeing a large buffer takes. The monitor asks again soon, and
+ * translates by itself what it can't have in time.
  */
+
+/*
+ * What the threads around the translation file wait for shows in the log: in
+ * the guest it is only a CPU that answers nobody for as long. Microseconds.
+ */
+#define SLOW            5000
+#define SLOW_BY_ITSELF  50000           /* so long gets a line in any case */
+
+typedef struct Slow {
+    int64_t told;                       /* atomic, as is all of it */
+    unsigned int more;
+} Slow;
+
+/* Whether something that took @took gets a line: of the shorter one a second */
+static bool tell_slow(Slow *s, int64_t took, int64_t now, unsigned int *more)
+{
+    if (took < SLOW) {
+        return false;
+    }
+    if (took < SLOW_BY_ITSELF &&
+        now - qatomic_read(&s->told) < G_USEC_PER_SEC) {
+        qatomic_inc(&s->more);
+        return false;
+    }
+    qatomic_set(&s->told, now);
+    *more = qatomic_xchg(&s->more, 0);
+    return true;
+}
+
+/* The steps of a vCPU's call for reads, and what each took */
+typedef struct ReadSteps {
+    int64_t at;                         /* the last look at the clock */
+    int64_t ask, copy, search, take;
+    bool held;                          /* fetch_lock was, by another thread */
+} ReadSteps;
+
+static void step_done(ReadSteps *s, int64_t *step)
+{
+    int64_t now = g_get_monotonic_time();
+
+    *step += now - s->at;
+    s->at = now;
+}
 
 /* As many as a disk serves at once with a gain; most of the time all sleep. */
 #define FETCHERS 8
@@ -1177,10 +1257,29 @@ static bool list_waits(void)
            qatomic_load_acquire(&shared()->given) != shared()->saved;
 }
 
+/* Leaves @buffer, or NULL, to a thread that may wait: free_spent() */
+static void spend(FetchBuffer *buffer)
+{
+    if (buffer) {
+        QSLIST_INSERT_HEAD_ATOMIC(&rs->spent, buffer, next);
+    }
+}
+
+/* On a thread that reads, without fetch_lock */
+static void free_spent(void)
+{
+    QSLIST_HEAD(, FetchBuffer) spent;
+    FetchBuffer *buffer, *next;
+
+    QSLIST_MOVE_ATOMIC(&spent, &rs->spent);
+    QSLIST_FOREACH_SAFE(buffer, &spent, next, next) {
+        g_free(buffer);
+    }
+}
+
 static void drop_fetch(Fetch *f)
 {
-    g_free(f->buffer);
-    f->buffer = NULL;
+    spend(g_steal_pointer(&f->buffer));
     f->state = FETCH_NONE;
 }
 
@@ -1218,6 +1317,9 @@ static void forget_fetches(const MonitorItem *item)
     if (item->what != MONITOR_DO_WRITE && item->what != MONITOR_DO_GIVE_BACK) {
         return;
     }
+    if (item->to <= rs->store_size && item->len <= rs->store_size - item->to) {
+        around_changed(rs->around, item->to, item->to + item->len);
+    }
     QEMU_LOCK_GUARD(&rs->fetch_lock);
     for (unsigned int i = 0; i < FETCHES; i++) {
         Fetch *f = &rs->fetches[i];
@@ -1230,6 +1332,30 @@ static void forget_fetches(const MonitorItem *item)
             }
         }
     }
+}
+
+/* item_do() for the list's thread, which vCPUs may wait for in the host */
+static bool item_do_timed(const MonitorItem *item)
+{
+    static const char *const names[] = {
+        [MONITOR_DO_WRITE] = "a write",
+        [MONITOR_DO_GIVE_BACK] = "giving back",
+        [MONITOR_DO_READ_AHEAD] = "an ask to read ahead",
+    };
+    static Slow slow;
+    int64_t begin = g_get_monotonic_time(), now;
+    bool good = item_do(item);
+    unsigned int more;
+
+    now = g_get_monotonic_time();
+    if (tell_slow(&slow, now - begin, now, &more)) {
+        log_later("rootstock: translation file: %s of %" PRIu64 " KiB took "
+                  "%.1f ms on its thread; %u others over %d ms before",
+                  item->what < ARRAY_SIZE(names) && names[item->what] ?
+                  names[item->what] : "?", item->len / KiB,
+                  (now - begin) / 1000.0, more, SLOW / 1000);
+    }
+    return good;
 }
 
 static void *list_thread(void *arg)
@@ -1257,7 +1383,7 @@ static void *list_thread(void *arg)
             rs->writes = true;
             qemu_mutex_unlock(&rs->store_lock);
             for (unsigned int i = 0; i < n; i++) {
-                bool good = item_do(&rs->items[i]);
+                bool good = item_do_timed(&rs->items[i]);
 
                 forget_fetches(&rs->items[i]);
                 qatomic_set(&list[i].done, good ? 1 : 2);
@@ -1284,9 +1410,8 @@ static bool read_can_be(const MonitorItem *item)
 }
 
 /*
- * Whether a read there finds all in memory. cachestat() cannot say it: it
- * counts pages too that are on their way from the disk, for which a read waits.
- * The mapping is there to be asked about, and nobody looks into it.
+ * Whether all of a read is in memory, by the mapping that is there to be asked
+ * about: nobody looks into it. A page on its way from the disk does not count.
  */
 static bool all_in_memory(uint64_t at, uint64_t len)
 {
@@ -1295,8 +1420,7 @@ static bool all_in_memory(uint64_t at, uint64_t len)
     unsigned int n = DIV_ROUND_UP(at + len - from, page);
     unsigned char is[MiB / (4 * KiB) + 1];
 
-    if (n > sizeof(is) || !rs->store_look ||
-        mincore(rs->store_look + from, n * page, is) < 0) {
+    if (n > sizeof(is) || mincore(rs->store_look + from, n * page, is) < 0) {
         return false;
     }
     for (unsigned int i = 0; i < n; i++) {
@@ -1309,32 +1433,48 @@ static bool all_in_memory(uint64_t at, uint64_t len)
 
 static bool look_at_store(void)
 {
-    void *look = mmap(NULL, store_pages(), PROT_NONE, MAP_SHARED, rs->store_fd,
-                      0);
+    uint64_t size = ROUND_UP(rs->store_size, qemu_real_host_page_size());
+    void *look = mmap(NULL, size, PROT_NONE, MAP_SHARED, rs->store_fd, 0);
 
     rs->store_look = look == MAP_FAILED ? NULL : look;
     return rs->store_look;
 }
 
-/* Finds out how to read what is in memory without waiting for the disk. */
+/*
+ * Finds out how to read what is in memory without waiting for the disk.
+ *
+ * Not every file system can say that a read would wait: bcachefs, NFS and tmpfs
+ * can't. Before Linux 6.5 there is no cachestat() to say when it would wait
+ * even so. There a vCPU looks first, and then reads: that can wait for the
+ * process's memory map, or for a page that went in between, but all through a
+ * thread is far worse. Nearly everything is in memory, and each piece would
+ * come too late.
+ *
+ * Any of it may wait to store the time of access, where that is not to be had
+ * without: store_no_atime(). Then too the file is another user's, and mincore()
+ * may say that all is there.
+ */
 static void try_reads(void)
 {
     g_autofree uint8_t *page = g_malloc(4 * KiB);
     struct iovec to = { page, 4 * KiB };
+    bool nowait = preadv2(rs->store_fd, &to, 1, 0, RWF_NOWAIT) >= 0 ||
+                  errno == EAGAIN;
     const char *how;
 
-    if (preadv2(rs->store_fd, &to, 1, 0, RWF_NOWAIT) >= 0 ||
-        errno == EAGAIN) {
+    if (!(fcntl(rs->store_fd, F_GETFL) & O_NOATIME)) {
+        rs->at_once = READ_BLIND;
+        how = "all go through a thread";
+    } else if (nowait && in_memory(0, 4 * KiB) >= 0) {
         rs->at_once = READ_NOWAIT;
         how = "are tried without waiting";
     } else if (look_at_store() && pread(rs->store_fd, page, 4 * KiB, 0) >= 0 &&
                all_in_memory(0, 4 * KiB)) {
-        /* Not every file system knows it: bcachefs and NFS do not. */
         rs->at_once = READ_LOOKS;
         how = "look first whether they would wait";
     } else {
         rs->at_once = READ_BLIND;
-        how = "all go through a thread first";
+        how = "all go through a thread";
     }
     info_report("rootstock: reads of the translation file %s", how);
 }
@@ -1342,54 +1482,60 @@ static void try_reads(void)
 /*
  * A read of what is not in memory. 1: a thread has read it since the last call,
  * and here it is. 2: that has failed. 3: a thread is still to read it, or there
- * is no place for that now.
+ * is no place for that now, or the lock is held, and then @steps says so.
  */
-static uint32_t fetch(const MonitorItem *item)
+static uint32_t fetch(const MonitorItem *item, ReadSteps *steps)
 {
-    g_autofree uint8_t *buffer = NULL;
+    FetchBuffer *buffer = NULL;
     Fetch *place = NULL;
+    uint32_t answer = 0;
 
-    WITH_QEMU_LOCK_GUARD(&rs->fetch_lock) {
-        drop_old_fetches();
-        for (unsigned int i = 0; i < FETCHES; i++) {
-            Fetch *f = &rs->fetches[i];
+    if (qemu_mutex_trylock(&rs->fetch_lock)) {
+        steps->held = true;
+        return 3;
+    }
+    for (unsigned int i = 0; i < FETCHES && !answer; i++) {
+        Fetch *f = &rs->fetches[i];
 
-            if (f->state == FETCH_NONE) {
-                if (!place || place->state != FETCH_NONE) {
-                    place = f;
-                }
-            } else if (f->at == item->to && f->len == item->len) {
-                if (!fetch_is_over(f)) {
-                    return 3;
-                }
-                buffer = g_steal_pointer(&f->buffer);
-                f->state = FETCH_NONE;
-                if (!buffer) {
-                    return 2;
-                }
-                break;
-            } else if (fetch_is_over(f) &&
-                       (!place || (place->state != FETCH_NONE &&
-                                   f->when < place->when))) {
+        if (f->state == FETCH_NONE) {
+            if (!place || place->state != FETCH_NONE) {
                 place = f;
             }
-        }
-        if (!buffer) {
-            if (place) {
-                drop_fetch(place);
-                *place = (Fetch) {
-                    .at = item->to,
-                    .len = item->len,
-                    .state = FETCH_WAITS,
-                    .when = g_get_monotonic_time(),
-                };
-                qemu_cond_signal(&rs->fetch_cond);
+        } else if (f->at == item->to && f->len == item->len) {
+            if (fetch_is_over(f)) {
+                buffer = g_steal_pointer(&f->buffer);
+                f->state = FETCH_NONE;
+                answer = buffer ? 1 : 2;
+            } else {
+                answer = 3;
             }
-            return 3;
+        } else if (fetch_is_over(f) &&
+                   (!place || (place->state != FETCH_NONE &&
+                               f->when < place->when))) {
+            place = f;
         }
     }
-    memcpy(rs->low + item->at, buffer, item->len);
-    return 1;
+    if (!answer) {
+        if (place) {
+            drop_fetch(place);
+            *place = (Fetch) {
+                .at = item->to,
+                .len = item->len,
+                .state = FETCH_WAITS,
+                .when = g_get_monotonic_time(),
+            };
+            qemu_cond_signal(&rs->fetch_cond);
+        }
+        answer = 3;
+    }
+    qemu_mutex_unlock(&rs->fetch_lock);
+    step_done(steps, &steps->search);
+    if (buffer) {
+        memcpy(rs->low + item->at, buffer->bytes, item->len);
+        spend(buffer);
+        step_done(steps, &steps->take);
+    }
+    return answer;
 }
 
 /* Under fetch_lock: what was asked for first, or NULL */
@@ -1430,18 +1576,19 @@ static bool store_read(uint8_t *to, uint64_t at, uint64_t len)
 }
 
 /*
- * What lies beside a piece is mostly wanted soon after it. The kernel's own way
- * to read ahead is not for this file: it marks a page in front of the end of
- * what it has read, and whoever comes to that page begins the next read, be it
- * a vCPU that finds all it wants in memory. This leaves no marks.
+ * Reads what lies beside a piece too: read-around.h. The kernel's own way to read
+ * ahead is not for this file: it marks a page in front of the end of what it has
+ * read, and whoever comes to that page begins the next read, be it a vCPU that
+ * finds all it wants in memory. This leaves no marks.
  */
 static void read_around(uint64_t at, uint64_t len)
 {
-    const uint64_t block = 128 * KiB;
-    uint64_t from = ROUND_DOWN(at, block);
+    uint64_t end = at + len, from;
 
-    posix_fadvise(rs->store_fd, from, ROUND_UP(at + len, block) - from,
-                  POSIX_FADV_WILLNEED);
+    while (at < end) {
+        at = around_next(rs->around, at, end, &from);
+        posix_fadvise(rs->store_fd, from, at - from, POSIX_FADV_WILLNEED);
+    }
 }
 
 static void *fetch_thread(void *arg)
@@ -1449,10 +1596,18 @@ static void *fetch_thread(void *arg)
     QEMU_LOCK_GUARD(&rs->fetch_lock);
     for (;;) {
         Fetch *f = next_fetch();
-        uint8_t *buffer;
+        FetchBuffer *buffer;
 
         if (!f) {
-            if (drop_old_fetches()) {
+            bool left = drop_old_fetches();
+
+            if (qatomic_read(&rs->spent.slh_first)) {
+                qemu_mutex_unlock(&rs->fetch_lock);
+                free_spent();
+                qemu_mutex_lock(&rs->fetch_lock);
+                continue;
+            }
+            if (left) {
                 qemu_cond_timedwait(&rs->fetch_cond, &rs->fetch_lock,
                                     FETCH_KEEPS / 1000);
             } else {
@@ -1463,9 +1618,10 @@ static void *fetch_thread(void *arg)
         /* Nobody takes its place before it is done. */
         f->state = FETCH_BEGUN;
         qemu_mutex_unlock(&rs->fetch_lock);
+        free_spent();
         read_around(f->at, f->len);
-        buffer = g_malloc(f->len);
-        if (!store_read(buffer, f->at, f->len)) {
+        buffer = g_malloc(sizeof(*buffer) + f->len);
+        if (!store_read(buffer->bytes, f->at, f->len)) {
             g_free(g_steal_pointer(&buffer));
         }
         qemu_mutex_lock(&rs->fetch_lock);
@@ -1479,45 +1635,64 @@ static void *fetch_thread(void *arg)
     return NULL;
 }
 
-/* What of @item the host has in memory: how many of its first bytes */
-static ssize_t read_at_once(const MonitorItem *item)
+/*
+ * Whether all pages of a read are in memory, or on their way there from the
+ * disk. To ask takes no lock and begins nothing.
+ */
+static bool may_be_read(uint64_t at, uint64_t len)
+{
+    const uint64_t page = qemu_real_host_page_size();
+    uint64_t from = ROUND_DOWN(at, page), end = ROUND_UP(at + len, page);
+
+    return in_memory(from, end - from) >= (int64_t)(end - from);
+}
+
+/*
+ * RWF_NOWAIT alone is not enough: for a page that isn't there it begins to read
+ * ahead, and where memory is short that waits until some is free. For a page
+ * that is still on its way it does nothing, and says so.
+ *
+ * 1: it is there. 2: it never will be. 3: the monitor may ask again. If the lock
+ * was held at a read before, nobody looks again in this call.
+ */
+static uint32_t read_one(const MonitorItem *item, ReadSteps *steps)
 {
     struct iovec to = { rs->low + item->at, item->len };
 
-    switch (rs->at_once) {
-    case READ_NOWAIT:
-        return preadv2(rs->store_fd, &to, 1, item->to, RWF_NOWAIT);
-    case READ_LOOKS:
-        /*
-         * A page that goes in between is waited for. That is right, only slow,
-         * and rare: nobody had wanted it for long.
-         */
-        if (all_in_memory(item->to, item->len)) {
-            return pread(rs->store_fd, to.iov_base, to.iov_len, item->to);
-        }
-        break;
-    case READ_BLIND:
-        break;
-    }
-    return -1;
-}
-
-/* 1: it is there. 2: it never will be. 3: the monitor may ask again. */
-static uint32_t read_one(const MonitorItem *item)
-{
     if (!read_can_be(item)) {
         return 2;
     }
-    return read_at_once(item) == item->len ? 1 : fetch(item);
+    if (rs->at_once != READ_BLIND) {
+        bool looks = rs->at_once == READ_LOOKS;
+        bool there = looks ? all_in_memory(item->to, item->len) :
+                             may_be_read(item->to, item->len);
+        ssize_t n = -1;
+
+        step_done(steps, &steps->ask);
+        if (there) {
+            n = preadv2(rs->store_fd, &to, 1, item->to, looks ? 0 : RWF_NOWAIT);
+            step_done(steps, &steps->copy);
+        }
+        if (n == item->len) {
+            return 1;
+        }
+    }
+    return steps->held ? 3 : fetch(item, steps);
 }
 
 /*
  * A vCPU's call: the reads in the @count places from @place on. The places are
  * the monitor's again as soon as `done` says so.
  */
-static void reads_now(uint32_t place, uint32_t count)
+static void reads_now(unsigned int index, uint32_t place, uint32_t count)
 {
+    static Slow slow;
     uint64_t at = qatomic_load_acquire(&shared()->reads_at);
+    const int64_t begin = g_get_monotonic_time();
+    ReadSteps steps = { .at = begin };
+    uint32_t said[4] = { 0 };
+    uint64_t bytes = 0;
+    unsigned int more;
     MonitorItem *items;
 
     if (rs->store_fd < 0 || at < AT_HEAP || at % 8 ||
@@ -1532,12 +1707,27 @@ static void reads_now(uint32_t place, uint32_t count)
     items = (MonitorItem *)(rs->low + at) + place;
     for (uint32_t i = 0; i < count; i++) {
         const MonitorItem item = items[i];
+        uint32_t done;
 
         if (item.what != MONITOR_DO_READ) {
             store_broken("read that it calls for", item.what);
             return;
         }
-        qatomic_store_release(&items[i].done, read_one(&item));
+        done = read_one(&item, &steps);
+        qatomic_store_release(&items[i].done, done);
+        said[done]++;
+        bytes += item.len;
+    }
+    if (tell_slow(&slow, steps.at - begin, steps.at, &more)) {
+        log_later("rootstock: translation file: vCPU %u's call for %u reads of "
+                  "%" PRIu64 " KiB took %.1f ms: asking what is in memory "
+                  "%.1f, reading that %.1f, the search for what a thread has read %.1f, taking "
+                  "that %.1f%s. %u are done, %u failed, %u are to be asked for "
+                  "again; %u others over %d ms before",
+                  index, count, bytes / KiB, (steps.at - begin) / 1000.0,
+                  steps.ask / 1000.0, steps.copy / 1000.0,
+                  steps.search / 1000.0, steps.take / 1000.0, steps.held ? ", and the lock was held" :
+                  "", said[1], said[2], said[3], more, SLOW / 1000);
     }
 }
 
@@ -1619,11 +1809,6 @@ static void store_exit(Notifier *n, void *data)
     tell_ahead();
 }
 
-static uint64_t store_pages(void)
-{
-    return ROUND_UP(rs->store_size, qemu_real_host_page_size());
-}
-
 /*
  * Gives the file the length that it keeps. It is as long as the user allows, or
  * 64 GiB but not more than a tenth of what the disk has free, and never cut.
@@ -1677,8 +1862,8 @@ static bool store_lengthen(Error **errp)
 /*
  * A read of a file that was written since the last one stores the time of
  * access, and a vCPU that reads would wait for the file system's journal with
- * that. The host refuses it for the file of somebody else: then it is as
- * before. Whatever reads or maps the file does so by this one descriptor.
+ * that. The host refuses it for the file of somebody else: then all reads go
+ * through a thread. Whatever reads the file does so by this one descriptor.
  */
 static void store_no_atime(void)
 {
@@ -1690,16 +1875,23 @@ static void store_no_atime(void)
     }
 }
 
+/* $ROOTSTOCK_STORE, or else a directory in the user's cache */
+static char *cache_directory(void)
+{
+    const char *dir = getenv("ROOTSTOCK_STORE");
+
+    return dir && *dir ? g_strdup(dir) :
+           g_build_filename(g_get_user_cache_dir(), "rootstock", NULL);
+}
+
 /*
  * Without `store` the translation file bears the machine's uuid, in the
- * directory of $ROOTSTOCK_STORE or else in the user's cache. NULL: the machine
- * has no uuid by which the next start would find it.
+ * cache_directory(). NULL: the machine has no uuid by which the next start
+ * would find it.
  */
 static char *store_place(MachineState *ms)
 {
-    const char *dir = getenv("ROOTSTOCK_STORE");
-    g_autofree char *cache = g_build_filename(g_get_user_cache_dir(),
-                                              "rootstock", NULL);
+    g_autofree char *dir = cache_directory();
     g_autofree char *name = NULL;
     uint64_t uuid = 0;
 
@@ -1713,7 +1905,6 @@ static char *store_place(MachineState *ms)
     } else {
         return NULL;
     }
-    dir = dir && *dir ? dir : cache;
     /* If this fails, so does making the file, which says why. */
     g_mkdir_with_parents(dir, 0700);
     return g_build_filename(dir, name, NULL);
@@ -1809,9 +2000,10 @@ static void store_open(MachineState *ms)
     qemu_cond_init(&rs->store_cond);
     qemu_mutex_init(&rs->ahead_lock);
     qemu_cond_init(&rs->ahead_cond);
+    rs->store_size = lseek(rs->store_fd, 0, SEEK_END);
+    rs->around = bitmap_new(around_blocks(rs->store_size));
     qemu_thread_create(&thread, "rootstock-ahead", ahead_thread, NULL,
                        QEMU_THREAD_DETACHED);
-    rs->store_size = lseek(rs->store_fd, 0, SEEK_END);
     store_threads();
     qemu_add_exit_notifier(&notifier);
 }
@@ -1889,13 +2081,27 @@ static bool first_write_waits(void)
  * meanwhile, as nothing of theirs is moved. The advice is for this block alone:
  * in what isn't taken a vCPU's first write would look for a large page, for up
  * to 0.1 s.
+ *
+ * One write takes it, which changes nothing, and not MADV_POPULATE_WRITE: that
+ * holds the lock of the whole process's memory while the kernel looks for a
+ * large page. If another thread wants to map something then, it waits, and all
+ * who only want to read wait behind it, KVM among them as it looks for a page
+ * that a vCPU wants. A first write needs only the lock of its own mapping, from
+ * Linux 6.4 on.
+ *
+ * Without a large page the write leaves one small page there, not all of them.
  */
 static bool take_block(unsigned int i)
 {
+    const unsigned int pages = 2 * MiB / qemu_real_host_page_size();
+    unsigned char there[2 * MiB / (4 * KiB)];
     uint8_t *at = rs->low + i * 2 * MiB;
 
-    return qemu_madvise(at, 2 * MiB, QEMU_MADV_HUGEPAGE) == 0 &&
-           qemu_madvise(at, 2 * MiB, QEMU_MADV_POPULATE_WRITE) == 0;
+    if (qemu_madvise(at, 2 * MiB, QEMU_MADV_HUGEPAGE) < 0) {
+        return false;
+    }
+    qatomic_cmpxchg(at, 0, 0);
+    return mincore(at, 2 * MiB, there) == 0 && there[pages - 1] & 1;
 }
 
 /*
@@ -1954,14 +2160,14 @@ static BlockState look_at_block(unsigned int i, BlockState state)
         }
         return state;
     }
-    if (state == BLOCK_USED || state == BLOCK_REFUSED ||
-        mincore(at, 2 * MiB, there) < 0) {
+    if (state == BLOCK_USED || mincore(at, 2 * MiB, there) < 0) {
         return state;
     }
     for (unsigned int page = 0; page < pages; page++) {
         n += there[page] & 1;
     }
-    return n >= pages / 2 ? BLOCK_USED : n ? BLOCK_BEGUN : BLOCK_EMPTY;
+    return n >= pages / 2 ? BLOCK_USED : state == BLOCK_REFUSED ? state :
+           n ? BLOCK_BEGUN : BLOCK_EMPTY;
 }
 
 /*
@@ -1982,6 +2188,7 @@ static BlockState look_at_block(unsigned int i, BlockState state)
 static void *large_pages(void *opaque)
 {
     enum { AHEAD = 8, LEAST = 20, MOST = 2000 };         /* blocks; ms */
+    static Slow slow;
     g_autofree uint8_t *state = g_new0(uint8_t, LOW_BLOCKS);
     unsigned int pause = LEAST;
     bool small = false;
@@ -2017,8 +2224,17 @@ static void *large_pages(void *opaque)
             }
         } else if (i >= 0) {
             do {
+                int64_t begin = g_get_monotonic_time(), end;
                 bool did = take_block(i);
+                unsigned int more;
 
+                end = g_get_monotonic_time();
+                if (tell_slow(&slow, end - begin, end, &more)) {
+                    log_later("rootstock: a large page took %.1f ms on its "
+                              "thread%s; %u others over %d ms before",
+                              (end - begin) / 1000.0, did ? "" :
+                              ", and there was none", more, SLOW / 1000);
+                }
                 state[i] = did ? BLOCK_TAKEN : BLOCK_REFUSED;
                 qatomic_set(&rs->ahead_blocks, rs->ahead_blocks + did);
                 i = next_block(state, LOW_BLOCKS, AHEAD);
@@ -2144,14 +2360,23 @@ static uint64_t monitor_heap_end(uint64_t size)
     "when it does: the lines with `tsc` in `sudo dmesg` say why, and an " \
     "update of the PC's BIOS may cure it"
 
-static void write_boot(void)
+/*
+ * For a machine at its start or reset, @wide is MONITOR_MAY_WIDEN. Else it's for
+ * the same machine in a new monitor: what QEMU's copies of the registers say is
+ * no matter then, and the lines stay as they are, as a device may move one at
+ * any time.
+ */
+static void write_boot(uint32_t wide)
 {
+    const bool wider = wide != MONITOR_MAY_WIDEN;
     MachineState *ms = current_machine;
     MachineClass *mc = MACHINE_GET_CLASS(ms);
     CPUARMState *env = cpu_env(first_cpu);
     ARMCPU *cpu = ARM_CPU(first_cpu);
     MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
     MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+    const MonitorBoot was = *boot;
+    size_t lines = offsetof(MonitorShared, irq_cpu);
     MemoryRegionSection ram;
     uint64_t gicd, gicr, cache;
     int khz;
@@ -2186,7 +2411,13 @@ static void write_boot(void)
 
     memset(rs->low + AT_IMAGE, 0, image->memory);
     memcpy(rs->low + AT_IMAGE, rs->image, rs->image_size);
-    memset(rs->low + AT_SHARED, 0, sizeof(MonitorShared));
+    QEMU_BUILD_BUG_ON(offsetof(MonitorShared, level) != 0 ||
+                      offsetof(MonitorShared, irq_cpu) !=
+                      sizeof(shared()->level) + sizeof(shared()->raised));
+    if (!wider) {
+        memset(rs->low + AT_SHARED, 0, lines);
+    }
+    memset(rs->low + AT_SHARED + lines, 0, sizeof(MonitorShared) - lines);
     *boot = (MonitorBoot) {
         .magic = MONITOR_MAGIC,
         .version = MONITOR_VERSION,
@@ -2197,19 +2428,22 @@ static void write_boot(void)
         .shared = { AT_SHARED, sizeof(MonitorShared) },
         .ram = { ram.offset_within_address_space, ms->ram_size },
         .low_base = 1ULL << rs->low_bit,
-        .arm_entry = env->pc,
-        .arm_x0 = rs->x0_set ? rs->x0 : env->xregs[0],
+        .arm_entry = wider ? was.arm_entry : env->pc,
+        .arm_x0 = wider ? was.arm_x0 : rs->x0_set ? rs->x0 : env->xregs[0],
         .counter_hz = cpu->gt_cntfrq_hz,
         .tsc_hz = khz * 1000ULL,
         .pa_bits = rs->low_bit,
         .spis = rs->spis,
         .gicd = gicd,
         .gicr = gicr,
-        .firmware = firmware_span(ram.mr, env->pc),
+        .firmware = wider ? was.firmware : firmware_span(ram.mr, env->pc),
         .engine = rs->engine,
         .store_len = rs->store_fd < 0 ? 0 : rs->store_size,
+        .cpu_numbers = guest_cpu_numbers(image, rs->monitor),
+        .midr = guest_cpu_midr(image, rs->monitor),
         .own_cpus = rs->own->there,
         .mwait_leaves = rs->mwait_leaves,
+        .wide = wide,
     };
     memory_region_unref(ram.mr);
     rs->booted = true;
@@ -2293,11 +2527,13 @@ static void start_vcpu(AccelCPUState *a, unsigned int index)
     MUST(a->fd, KVM_SET_MP_STATE, &runnable);
 }
 
-/* Whoever sends it to the monitor's own vCPU has set that one's before. */
+/* The vCPU that this thread runs, one of the monitor's own too */
+static __thread AccelCPUState *here;
+
 static void rootstock_ipi(int sig)
 {
-    if (current_cpu) {
-        qatomic_set(&current_cpu->accel->run->immediate_exit, 1);
+    if (here) {
+        qatomic_set(&here->run->immediate_exit, 1);
     }
 }
 
@@ -2506,15 +2742,22 @@ static void make_vcpu(AccelCPUState *a, unsigned int index)
 }
 
 /* On the thread of a vCPU, which a signal then gets out of the guest */
-static void take_signals(void)
+static void take_signals(AccelCPUState *a, unsigned int index)
 {
     struct sigaction action = { .sa_handler = rootstock_ipi };
     sigset_t set;
 
+    here = a;
     sigaction(SIG_IPI, &action, NULL);
     pthread_sigmask(SIG_BLOCK, NULL, &set);
     sigdelset(&set, SIG_IPI);
     pthread_sigmask(SIG_SETMASK, &set, NULL);
+
+    a->thread = pthread_self();
+    a->schedstat = qemu_open_old("/proc/thread-self/schedstat", O_RDONLY);
+    if (pthread_getcpuclockid(a->thread, &a->used) == 0) {
+        qatomic_store_release(&rs->watched[index], a);
+    }
 }
 
 /*
@@ -2609,6 +2852,7 @@ static void print_log(void)
             continue;
         }
         log_later("rootstock: %s", rs->log_line->str);
+        g_string_assign(rs->log_last, rs->log_line->str);
         g_string_truncate(rs->log_line, 0);
     }
 }
@@ -2677,7 +2921,7 @@ static void forget_late(AccelCPUState *a, unsigned int index)
 static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
 {
     if ((call & 0xff) == MONITOR_CALL_READ) {
-        reads_now(call >> 8 & 0xff, call >> 16);
+        reads_now(index, call >> 8 & 0xff, call >> 16);
         return 0;
     }
     switch (call) {
@@ -2690,7 +2934,10 @@ static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
         return EXCP_INTERRUPT;
     case MONITOR_CALL_LOG:
-        print_log();
+        /* All of a look comes at its end, if it is of interest. */
+        if (!rs->looks) {
+            print_log();
+        }
         return 0;
     case MONITOR_CALL_CRASH:
         qatomic_set(&rs->ended, true);
@@ -2706,10 +2953,32 @@ static int monitor_call(AccelCPUState *a, unsigned int index, uint32_t call)
         }
         a->parked = true;
         return EXCP_INTERRUPT;
+    case MONITOR_CALL_WIDER:
+        /* It waits for the park as one that sleeps does, or runs on. */
+        if (rs->wide == MONITOR_WIDE_SECOND) {
+            error_report("rootstock: the monitor asked for more than the "
+                         "second way to have 48 bits of address");
+            return -1;
+        }
+        qatomic_set(&rs->wants_wide, true);
+        qemu_bh_schedule(rs->widen);
+        return 0;
     case MONITOR_CALL_SAVE:
         /* KVM takes this one where there is a file. */
         return 0;
+    case MONITOR_CALL_FITS:
+        if (!rs->looks) {
+            error_report("rootstock: the monitor looked where it was to run");
+            return -1;
+        }
+        rs->fits = true;
+        qatomic_store_release(&rs->looked, true);
+        return EXCP_INTERRUPT;
     case MONITOR_CALL_NO_STATE:
+        if (rs->looks) {
+            qatomic_store_release(&rs->looked, true);
+            return EXCP_INTERRUPT;
+        }
         qatomic_set(&rs->ended, true);
         finish_log();
         error_report("rootstock: the monitor cannot go on with this saved "
@@ -2989,6 +3258,246 @@ static void is_out(AccelCPUState *a, bool signalled)
     }
 }
 
+/* ------------------------------------------------- a vCPU that hangs --- */
+
+/*
+ * A vCPU that hangs in the monitor with its interrupts off can't say so, and
+ * soon the others wait for it: the machine stands still, with all CPUs busy.
+ * The monitor may keep a number for each vCPU that goes up at each interrupt it
+ * takes, `alive_at`. Where one stands still although its vCPU hardly sleeps, the
+ * log gets where that vCPU is.
+ */
+#define ALIVE_TICKS 3           /* so many seconds it stands still */
+#define LOOKS 3                 /* 100 ms from one to the next */
+/*
+ * It has run for so long meanwhile. One that got no CPU took no interrupt
+ * either, and hangs nowhere.
+ */
+#define ALIVE_RAN (100 * 1000 * 1000)
+#define TURN (500 * 1000)       /* Linux gives a thread more than this at once */
+
+/* What watch_thread() knows of a vCPU, at its last ticks */
+typedef struct Watch {
+    uint64_t number;
+    unsigned int still;         /* ticks at which it was the same */
+    int64_t ran;                /* what its thread had run at the first */
+    int64_t used[ALIVE_TICKS];  /* awake_ns() */
+    enum { WATCH_NOT, WATCH_HANGS, WATCH_NEVER_OUT } found;
+    unsigned int looks;
+    struct { uint64_t rip, rsp, flags; } at[LOOKS];
+} Watch;
+
+/*
+ * How long the vCPU's thread has been awake: it ran, or it waited for a CPU on a
+ * host that has more to do. Where Linux does not count the second, the first,
+ * which is in @ran too.
+ */
+static int64_t awake_ns(const AccelCPUState *a, int64_t *ran)
+{
+    char text[64];
+    int64_t waited;
+    ssize_t n = pread(a->schedstat, text, sizeof(text) - 1, 0);
+
+    if (n > 0) {
+        text[n] = 0;
+        if (sscanf(text, "%" SCNd64 " %" SCNd64, ran, &waited) == 2 && *ran) {
+            return *ran + waited;
+        }
+    }
+    *ran = clock_ns(a->used);
+    return *ran;
+}
+
+/*
+ * On the vCPU's thread, out of KVM_RUN and with `immediate_exit` cleared: a
+ * question that comes behind this sets that again.
+ */
+static void tell_where(AccelCPUState *a)
+{
+    struct kvm_regs r;
+
+    if (unlikely(qatomic_load_acquire(&a->look)) &&
+        ioctl(a->fd, KVM_GET_REGS, &r) == 0) {
+        a->rip = r.rip;
+        a->rsp = r.rsp;
+        a->flags = r.rflags;
+        qatomic_store_release(&a->look, false);
+    }
+}
+
+/*
+ * Has the vCPU out of the guest for a moment. If it doesn't come in 1 s, that is
+ * the host's kernel. But the first turn on a CPU is enough to come out, and on a
+ * busy host it may have had none.
+ */
+static void look_where(AccelCPUState *a, Watch *w)
+{
+    int64_t before, after;
+
+    awake_ns(a, &before);
+    qatomic_store_release(&a->look, true);
+    pthread_kill(a->thread, SIG_IPI);
+    for (int i = 0; i < 1000; i++) {
+        g_usleep(1000);
+        if (!qatomic_load_acquire(&a->look)) {
+            w->at[w->looks].rip = a->rip;
+            w->at[w->looks].rsp = a->rsp;
+            w->at[w->looks].flags = a->flags;
+            w->looks++;
+            if (a->flags & X86_FLAGS_IF) {
+                /* It takes interrupts, or does again. */
+                w->found = WATCH_NOT;
+            }
+            return;
+        }
+    }
+    qatomic_set(&a->look, false);
+    awake_ns(a, &after);
+    w->found = after - before < TURN ? WATCH_NOT : WATCH_NEVER_OUT;
+}
+
+/* The vCPUs' numbers, or NULL: the monitor has none, or not yet. */
+static const uint8_t *alive_numbers(unsigned int cpus, bool *told)
+{
+    uint64_t at = qatomic_load_acquire(&shared()->alive_at);
+    uint64_t size = cpus * MONITOR_ALIVE_STEP;
+    uint64_t end = rs->low_used;        /* It makes one heap of both spans. */
+
+    if (!at) {
+        return NULL;
+    }
+    if (at % sizeof(uint64_t) || at < AT_HEAP || at > end || size > end - at) {
+        if (!*told) {
+            warn_report("rootstock: the monitor says that its vCPUs' numbers "
+                        "are at 0x%" PRIx64 ", which is not in its memory: "
+                        "nobody looks whether one hangs", at);
+            *told = true;
+        }
+        return NULL;
+    }
+    return rs->low + at;
+}
+
+/* True: something hangs, and the log has it. */
+static bool look_at_hanging(Watch *watches, unsigned int cpus,
+                            const uint8_t *numbers)
+{
+    unsigned int hang = 0;
+
+    for (int look = 0; look < LOOKS; look++) {
+        if (look) {
+            g_usleep(100 * 1000);
+        }
+        for (unsigned int i = 0; i < cpus; i++) {
+            Watch *w = &watches[i];
+            AccelCPUState *a = qatomic_load_acquire(&rs->watched[i]);
+
+            if (w->found != WATCH_HANGS) {
+                continue;
+            }
+            if (a) {
+                look_where(a, w);
+            } else {
+                w->found = WATCH_NOT;
+            }
+        }
+    }
+    /* Whoever stops the machine has the vCPUs out for a time of its own. */
+    if (!runstate_is_running()) {
+        return false;
+    }
+    for (unsigned int i = 0; i < cpus; i++) {
+        Watch *w = &watches[i];
+
+        if (w->found != WATCH_NOT && w->number !=
+            qatomic_read((uint64_t *)(numbers + i * MONITOR_ALIVE_STEP))) {
+            w->found = WATCH_NOT;
+        }
+        hang += w->found != WATCH_NOT;
+    }
+    if (!hang) {
+        return false;
+    }
+    warn_report("rootstock: %u of %u vCPUs hang: they never sleep and take no "
+                "interrupts", hang, cpus);
+    for (unsigned int i = 0; i < cpus; i++) {
+        Watch *w = &watches[i];
+        g_autoptr(GString) line = g_string_new(NULL);
+
+        if (w->found == WATCH_NOT) {
+            continue;
+        }
+        g_string_printf(line, "vCPU %u, for %u s:", i, w->still);
+        for (unsigned int look = 0; look < w->looks; look++) {
+            g_string_append_printf(line, "%s rip %" PRIx64 " rsp %" PRIx64
+                                   " flags %" PRIx64, look ? "," : "",
+                                   w->at[look].rip, w->at[look].rsp,
+                                   w->at[look].flags);
+        }
+        if (w->found == WATCH_NEVER_OUT) {
+            g_string_append_printf(line, "%s it does not come out of the "
+                                   "guest: it hangs in the host",
+                                   w->looks ? ";" : "");
+        }
+        info_report("rootstock: %s", line->str);
+    }
+    return true;
+}
+
+/* Costs one look at each number and at each thread's time a second. */
+static void *watch_thread(void *arg)
+{
+    g_autofree Watch *watches = g_new0(Watch, MONITOR_MAX_CPUS);
+    int64_t ticks[ALIVE_TICKS] = { 0 }, quiet = 0;
+    unsigned int cpus = current_machine->smp.cpus;
+    bool told = false;
+
+    for (uint64_t tick = 0;; tick++) {
+        const uint8_t *numbers;
+        unsigned int n = cpus, slot = tick % ALIVE_TICKS;
+        unsigned int last = (slot + ALIVE_TICKS - 1) % ALIVE_TICKS;
+        int64_t now, before = ticks[slot];
+        bool runs, hangs = false;
+
+        g_usleep(G_USEC_PER_SEC);
+        if (cpus < MONITOR_MAX_CPUS &&
+            qatomic_load_acquire(&rs->watched[cpus])) {
+            n++;                /* the monitor's own */
+        }
+        numbers = alive_numbers(n, &told);
+        runs = numbers && runstate_is_running();
+        now = clock_ns(CLOCK_MONOTONIC);
+        ticks[slot] = now;
+        for (unsigned int i = 0; i < n; i++) {
+            Watch *w = &watches[i];
+            AccelCPUState *a = qatomic_load_acquire(&rs->watched[i]);
+            int64_t ran = 0, used = a && runs ? awake_ns(a, &ran) : 0;
+            int64_t first = w->used[slot];
+            uint64_t number = !runs ? 0 :
+                qatomic_read((uint64_t *)(numbers + i * MONITOR_ALIVE_STEP));
+
+            w->used[slot] = used;
+            w->still = used && w->used[last] && w->number == number ?
+                       w->still + 1 : 0;
+            w->number = number;
+            w->looks = 0;
+            if (!w->still) {
+                w->ran = ran;
+            }
+            /* The others soon wait for one that hangs. They belong to it. */
+            w->found = ran - w->ran >= ALIVE_RAN &&
+                       used - w->used[last] >= (now - ticks[last]) / 6 * 5 ?
+                       WATCH_HANGS : WATCH_NOT;
+            hangs |= w->found && w->still >= ALIVE_TICKS &&
+                     used - first >= (now - before) / 6 * 5;
+        }
+        if (hangs && now >= quiet && look_at_hanging(watches, n, numbers)) {
+            quiet = now + 60 * NANOSECONDS_PER_SECOND;
+        }
+    }
+    return NULL;
+}
+
 /*
  * Runs until something is to be done under the BQL: what that is comes back
  * from monitor_call(), or is EXCP_INTERRUPT where @leave asks for it, or -1.
@@ -3024,6 +3533,7 @@ static int run_until(CPUState *cpu, const bool *leave)
 
         if (err == EINTR || err == EAGAIN) {
             qatomic_set(&run->immediate_exit, 0);
+            tell_where(cpu->accel);
             ret = EXCP_INTERRUPT;
             break;
         }
@@ -3041,7 +3551,9 @@ static int run_until(CPUState *cpu, const bool *leave)
     forget_late(cpu->accel, cpu->cpu_index);
     if (ret < 0) {
         print_vcpu(cpu->accel, cpu->cpu_index);
-        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        if (!rs->looks) {
+            vm_stop(RUN_STATE_INTERNAL_ERROR);
+        }
     }
     return ret;
 }
@@ -3087,7 +3599,7 @@ static void *own_thread(void *arg)
 {
     OwnCPU *own = arg;
 
-    take_signals();
+    take_signals(&own->a, own->index);
     qemu_mutex_lock(&own->lock);
     for (;;) {
         int ret;
@@ -3120,6 +3632,7 @@ static void *own_thread(void *arg)
         forget_late(&own->a, own->index);
         own->inside = false;
         qatomic_set(&own->a.run->immediate_exit, 0);
+        tell_where(&own->a);
         if (ret < 0) {
             own->runs = false;
         }
@@ -3378,22 +3891,19 @@ static void copy_registers(CPUState *cpu, const MonitorRegisters *r)
 /* Where a vCPU was too late nobody waits for it again so soon. */
 #define PARK_AGAIN 30000
 
-/*
- * Reads the registers of all vCPUs into QEMU's copies. What cannot be read
- * stays as it was: at a start that is the state there.
- */
-static void park(void)
+/* False: they can't be asked to. True: those that were not too late are. */
+static bool park_all(void)
 {
     int64_t end = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + PARK_TIME, left;
     CPUState *cpu;
 
     if (qatomic_read(&rs->ended) || rs->parking) {
-        return;
+        return false;
     }
     CPU_FOREACH(cpu) {
         /* Not started, or the monitor has not said that it can do it */
         if (cpu->vcpu_dirty || !registers(cpu->cpu_index)) {
-            return;
+            return false;
         }
     }
 
@@ -3435,7 +3945,20 @@ static void park(void)
         warn_report("rootstock: the monitor's own vCPU did not come to a stop "
                     "in time");
     }
+    return true;
+}
 
+/*
+ * Reads the registers of all vCPUs into QEMU's copies. What cannot be read
+ * stays as it was: at a start that is the state there.
+ */
+static void park(void)
+{
+    CPUState *cpu;
+
+    if (!park_all()) {
+        return;
+    }
     CPU_FOREACH(cpu) {
         if (cpu->accel->parked) {
             copy_registers(cpu, registers(cpu->cpu_index));
@@ -3459,20 +3982,47 @@ static bool look_at_file(const char *name, SavedFile *file)
     return true;
 }
 
+/* A file that got another time, and the one it had */
+typedef struct Parted {
+    int fd;
+    struct timespec was;
+} Parted;
+
+/* False if one of them did not get its time back. Closes them. */
+static bool put_times_back(GArray *files)
+{
+    bool all = true;
+
+    for (unsigned int i = 0; i < files->len; i++) {
+        Parted *file = &g_array_index(files, Parted, i);
+        struct timespec times[2] = { { .tv_nsec = UTIME_OMIT }, file->was };
+
+        all &= futimens(file->fd, times) == 0 && fsync(file->fd) == 0;
+        close(file->fd);
+    }
+    g_array_set_size(files, 0);
+    return all;
+}
+
 /*
  * The machine is about to run, and its disks part from the memory that was
  * saved with them. That must be on the disk before anything of the guest's
  * is: a flush of the guest's keeps what it wrote but not the time, so after
  * a power cut the saved memory would seem to fit. The time is another than
- * before even where the clock was set back.
+ * before even where the clock was set back. Where one of them can't be marked
+ * none is, and the saved machine is as good as before.
  */
 static bool part_from_saved(Error **errp)
 {
+    g_autoptr(GArray) parted = g_array_new(false, false, sizeof(Parted));
+    int64_t began = g_get_monotonic_time(), took;
     BlockDriverState *bs = NULL;
 
     while ((bs = bdrv_next_node(bs))) {
+        struct stat st;
+        Parted file;
         SavedFile was, is;
-        int fd, tries = 0;
+        int fd, tries = 0, why;
         bool done;
 
         if (!bs->drv || strcmp(bs->drv->format_name, "file") ||
@@ -3480,7 +4030,12 @@ static bool part_from_saved(Error **errp)
             continue;
         }
         fd = open(bs->filename, O_RDONLY | O_CLOEXEC);
-        done = fd >= 0 && look_at_file(bs->filename, &was);
+        done = fd >= 0 && look_at_file(bs->filename, &was) &&
+               fstat(fd, &st) == 0;
+        if (done) {
+            file = (Parted) { fd, st.st_mtim };
+            g_array_append_val(parted, file);
+        }
         do {
             /* Some file systems count in seconds */
             if (tries) {
@@ -3491,15 +4046,27 @@ static bool part_from_saved(Error **errp)
         } while (done && is.changed == was.changed && tries++ < 150);
         done = done && is.changed != was.changed && fsync(fd) == 0;
         if (!done) {
-            error_setg_errno(errp, errno, "'%s' cannot be marked as changed "
-                             "since the VM was saved", bs->filename);
-        }
-        if (fd >= 0) {
-            close(fd);
-        }
-        if (!done) {
+            why = errno;
+            if (put_times_back(parted)) {
+                error_setg_errno(errp, why, "'%s' cannot be marked as changed "
+                                 "since the VM was saved", bs->filename);
+            } else {
+                error_setg_errno(errp, why, "'%s' cannot be marked as changed "
+                                 "since the VM was saved, and others that were "
+                                 "still are: the saved VM is lost",
+                                 bs->filename);
+            }
             return false;
         }
+    }
+    for (unsigned int i = 0; i < parted->len; i++) {
+        close(g_array_index(parted, Parted, i).fd);
+    }
+    /* Nothing answers in the meantime. The disk may be another's just then. */
+    took = g_get_monotonic_time() - began;
+    if (took > G_USEC_PER_SEC) {
+        info_report("rootstock: the saved VM waited %" PRId64 " ms for the disk "
+                    "before it could go on", took / 1000);
     }
     return true;
 }
@@ -3577,6 +4144,9 @@ static void state_changed(void *opaque, bool running, RunState state)
         rs->ran = true;
         counter_goes_on();
         release();
+        if (qatomic_read(&rs->wants_wide)) {
+            qemu_bh_schedule(rs->widen);
+        }
     }
     own_go(running);
     if (!running) {
@@ -3596,7 +4166,7 @@ static void *vcpu_thread(void *arg)
     cpu->accel = g_new0(AccelCPUState, 1);
     make_vcpu(cpu->accel, cpu->cpu_index);
     cpu->vcpu_dirty = true;
-    take_signals();
+    take_signals(cpu->accel, cpu->cpu_index);
     cpu_thread_signal_created(cpu);
     qemu_guest_random_seed_thread_part2(cpu->random_seed);
 
@@ -3612,6 +4182,15 @@ static void *vcpu_thread(void *arg)
         }
     } while (!cpu->unplug || cpu_can_run(cpu));
 
+    /*
+     * No machine that runs under Rootstock unplugs a vCPU. For one that did,
+     * this would have to wait for watch_thread(), which may look at it now.
+     */
+    qatomic_set(&rs->watched[cpu->cpu_index], NULL);
+    here = NULL;
+    if (cpu->accel->schedstat >= 0) {
+        close(cpu->accel->schedstat);
+    }
     munmap(cpu->accel->run, rs->run_size);
     close(cpu->accel->fd);
     g_free(cpu->accel);
@@ -3637,31 +4216,163 @@ static bool rootstock_cpu_thread_is_idle(CPUState *cpu)
     return false;
 }
 
+/* Has the monitor go on from there instead of beginning with a reset. */
+static void go_on_from(const uint8_t *state, uint32_t len)
+{
+    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+
+    boot->state = (MonitorSpan) { AT_STATE, ROUND_UP(len, 4 * KiB) };
+    memset(rs->low + AT_STATE, 0, boot->state.len);
+    memcpy(rs->low + AT_STATE, state, len);
+}
+
+/*
+ * A new monitor, once all vCPUs are out of the guest. @wide: write_boot(). It
+ * goes on from @state, or begins with a reset if that is NULL.
+ */
+static void new_monitor(uint32_t wide, const uint8_t *state, uint32_t len)
+{
+    bool there = rs->own->there;
+
+    if (there) {
+        own_hold();
+    }
+    own_reset();
+    if (rs->store_fd >= 0) {
+        store_hold(INT_MAX);
+        tell_ahead();
+    }
+    rs->ended = false;
+    rs->park_failed = 0;
+    qatomic_set(&rs->wants_wide, false);
+    rs->not_wide = 0;
+    write_tables();
+    write_boot(wide);
+    rs->wide = wide;
+    if (state) {
+        go_on_from(state, len);
+    }
+    if (rs->store_fd >= 0) {
+        qatomic_set(&rs->store_held, false);
+    }
+    own_release();
+}
+
 /* All vCPUs are out of the guest. The first one is told of a reset first. */
 static void rootstock_synchronize_post_reset(CPUState *cpu)
 {
     if (cpu == first_cpu) {
-        bool there = rs->own->there;
-
-        if (there) {
-            own_hold();
-        }
-        own_reset();
-        if (rs->store_fd >= 0) {
-            store_hold(INT_MAX);
-            tell_ahead();
-        }
-        rs->ended = false;
-        rs->park_failed = 0;
-        write_tables();
-        write_boot();
-        if (rs->store_fd >= 0) {
-            qatomic_set(&rs->store_held, false);
-        }
-        own_release();
+        new_monitor(MONITOR_MAY_WIDEN, NULL, 0);
     }
     cpu->vcpu_dirty = true;
     cpu->accel->parked = false;
+}
+
+/*
+ * The monitor's state once all vCPUs have parked, for a monitor that goes on
+ * from there. NULL: there is none, and @errp says why.
+ */
+static const uint8_t *parked_state(uint32_t *size, Error **errp)
+{
+    uint64_t at = shared()->state_at, len = shared()->state_len;
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        if (cpu->vcpu_dirty || !registers(cpu->cpu_index)) {
+            error_setg(errp, "the VM has only just been started, and can't be "
+                       "saved yet");
+            return NULL;
+        }
+        if (!is_parked(cpu->accel, cpu->cpu_index)) {
+            error_setg(errp, "vCPU %d has not come to a stop between two "
+                       "instructions", cpu->cpu_index);
+            return NULL;
+        }
+    }
+    if (rs->own->there && !is_parked(&rs->own->a, rs->own->index)) {
+        error_setg(errp, "the monitor's own vCPU has not come to a stop");
+        return NULL;
+    }
+    if (!len || len > MONITOR_STATE_LEN || at < AT_IMAGE ||
+        at > LOW_SIZE - len) {
+        error_setg(errp, "the monitor has not saved its state");
+        return NULL;
+    }
+    *size = len;
+    return rs->low + at;
+}
+
+/*
+ * A kernel with 48 bits of address in each half has begun, as those of most
+ * Linux distributions are. For that the monitor lays out its memory in another
+ * way, so another one takes the machine over: from the state that this one has
+ * once all vCPUs are parked, as if the machine had been saved and loaded. The
+ * guest's memory, the devices and the translation file stay as they are.
+ *
+ * If the machine has just been stopped that comes first, for a save it may be,
+ * and this once it runs again. A reset begins with a monitor that may be asked
+ * for it.
+ */
+static void widen(void *opaque)
+{
+    enum { TRIES = 5, AGAIN = 1 };                      /* seconds */
+    static QEMUTimer *again;
+    g_autofree uint8_t *state = NULL;
+    const uint8_t *there = NULL;
+    Error *err = NULL;
+    uint32_t len = 0;
+    CPUState *cpu;
+
+    if (!qatomic_read(&rs->wants_wide) || !runstate_is_running()) {
+        return;
+    }
+    if (park_all()) {
+        there = parked_state(&len, &err);
+    } else {
+        error_setg(&err, "its vCPUs could not be stopped");
+    }
+    if (qatomic_read(&rs->ended) || !runstate_is_running()) {
+        /* Somebody else has the machine now, and lets the vCPUs go on. */
+        error_free(err);
+        return;
+    }
+    if (!there) {
+        release();
+        if (++rs->not_wide < TRIES) {
+            error_free(err);
+            if (!again) {
+                again = timer_new_ms(QEMU_CLOCK_REALTIME, widen, NULL);
+            }
+            timer_mod(again, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                             AGAIN * 1000);
+            return;
+        }
+        if (rs->wide == MONITOR_WIDE) {
+            /* This monitor goes on too, with programs that are slow. */
+            qatomic_set(&rs->wants_wide, false);
+            error_prepend(&err, "rootstock: programs run slower in this guest "
+                          "until its next start, as the machine can't be made "
+                          "anew: ");
+            warn_report_err(err);
+            return;
+        }
+        error_prepend(&err, "rootstock: this guest needs 48 bits of address, "
+                      "and the machine can't be made anew for that: ");
+        error_report_err(err);
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        return;
+    }
+    state = g_memdup2(there, len);
+    print_log();
+
+    /* Whoever asked for it asked this monitor, however many they were. */
+    new_monitor(rs->wide == MONITOR_MAY_WIDEN ? MONITOR_WIDE
+                                              : MONITOR_WIDE_SECOND,
+                state, len);
+    CPU_FOREACH(cpu) {
+        cpu->vcpu_dirty = true;
+    }
+    release();
 }
 
 /*
@@ -3671,17 +4382,13 @@ static void rootstock_synchronize_post_reset(CPUState *cpu)
  */
 static void rootstock_synchronize_post_init(CPUState *cpu)
 {
-    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
     SavedState *saved = rs->saved;
 
     if (cpu != first_cpu || !rs->resumes) {
         return;
     }
     rs->resumes = false;
-    memcpy(rs->low + AT_STATE, saved->state, saved->len);
-    boot->state = (MonitorSpan) {
-        AT_STATE, ROUND_UP(saved->len, 4 * KiB)
-    };
+    go_on_from(saved->state, saved->len);
     memcpy(shared()->level, saved->level, sizeof(saved->level));
     memcpy(shared()->raised, saved->raised, sizeof(saved->raised));
 }
@@ -3738,6 +4445,7 @@ static bool load_monitor(Error **errp)
 {
     const char *name = rs->monitor ?: "rootstock.bin";
     g_autofree char *path = qemu_find_file(QEMU_FILE_TYPE_BIOS, name);
+    g_autofree char *sum = NULL;
     g_autoptr(GError) err = NULL;
     MonitorImageHeader *h;
 
@@ -3766,6 +4474,11 @@ static bool load_monitor(Error **errp)
                    "of memory", path, h->memory);
         return false;
     }
+    /* Who reads the log has to know which of the monitors was at work. */
+    sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, rs->image,
+                                      rs->image_size);
+    info_report("rootstock: the sha256 of the monitor's file begins with %.16s",
+                sum);
     return true;
 }
 
@@ -3960,9 +4673,9 @@ static bool look_at_files(SavedState *saved, const char **names, Error **errp)
 static bool put_state(void *opaque, Error **errp)
 {
     SavedState *saved = rs->saved;
-    uint64_t at = shared()->state_at, len = shared()->state_len;
     const char *names[MAX_FILES];
-    CPUState *cpu;
+    const uint8_t *state;
+    uint32_t len;
 
     if (!rs->saving) {
         error_setg(errp, "a VM is saved to a file of its own, by a migration, "
@@ -3973,30 +4686,109 @@ static bool put_state(void *opaque, Error **errp)
         error_setg(errp, "the VM has run while it was being saved");
         return false;
     }
-    CPU_FOREACH(cpu) {
-        if (!is_parked(cpu->accel, cpu->cpu_index)) {
-            error_setg(errp, "vCPU %d has not come to a stop between two "
-                       "instructions", cpu->cpu_index);
-            return false;
-        }
-    }
-    if (rs->own->there && !is_parked(&rs->own->a, rs->own->index)) {
-        error_setg(errp, "the monitor's own vCPU has not come to a stop");
-        return false;
-    }
-    if (!len || len > MONITOR_STATE_LEN || at < AT_IMAGE ||
-        at > LOW_SIZE - len) {
-        error_setg(errp, "the monitor has not saved its state");
+    state = parked_state(&len, errp);
+    if (!state) {
         return false;
     }
     describe_machine(saved);
     memcpy(saved->level, shared()->level, sizeof(saved->level));
     memcpy(saved->raised, shared()->raised, sizeof(saved->raised));
     memset(saved->state, 0, sizeof(saved->state));
-    memcpy(saved->state, rs->low + at, len);
+    memcpy(saved->state, state, len);
     saved->len = len;
     rs->tied = true;
     return look_at_files(saved, names, errp);
+}
+
+/* How long the monitor may take, in ms. It needs some tens on an idle host. */
+#define LOOK_TIME 60000
+
+/* On @cpu's thread, under the BQL. The first that is through ends it for all */
+static void look_one(CPUState *cpu, run_on_cpu_data data)
+{
+    CPUState *other;
+
+    start_vcpu(cpu->accel, cpu->cpu_index);
+    while (!qatomic_read(&rs->looked)) {
+        if (run_until(cpu, &rs->looked) < 0) {
+            break;
+        }
+    }
+    qatomic_store_release(&rs->looked, true);
+    CPU_FOREACH(other) {
+        qemu_cpu_kick(other);
+    }
+    rs->parking--;
+    qemu_cond_broadcast(&rs->park_cond);
+}
+
+/*
+ * What only the monitor can say of a saved machine: whether it knows the form,
+ * and whether this machine is what the guest was told. Its vCPUs run for that
+ * once, on nothing but their own memory. It has to be before the machine runs,
+ * as then the disks have parted from what was saved. Behind it the monitor is
+ * as after a reset.
+ */
+static bool monitor_looks(const SavedState *saved, Error **errp)
+{
+    const MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
+    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+    int64_t begin = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    int64_t end = begin + LOOK_TIME, left;
+    bool in_time = true;
+    CPUState *cpu;
+
+    if (!(image->own_cpus & MONITOR_LOOKS)) {
+        return true;            /* It can only say it when it is to run. */
+    }
+    go_on_from(saved->state, saved->len);
+    boot->looks_only = true;
+    boot->store_len = 0;
+    boot->own_cpus = 0;
+    rs->looks = true;
+    rs->fits = false;
+    qatomic_set(&rs->looked, false);
+    CPU_FOREACH(cpu) {
+        rs->parking++;
+        async_run_on_cpu(cpu, look_one, RUN_ON_CPU_NULL);
+    }
+    while (rs->parking) {
+        left = end - qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        in_time = in_time && left > 0;
+        if (in_time && !qatomic_read(&rs->looked)) {
+            qemu_cond_timedwait_bql(&rs->park_cond, left);
+            continue;
+        }
+        qatomic_store_release(&rs->looked, true);
+        CPU_FOREACH(cpu) {
+            qemu_cpu_kick(cpu);
+        }
+        qemu_cond_timedwait_bql(&rs->park_cond, 10);
+    }
+    rs->looks = false;
+    if (rs->fits) {
+        info_report("rootstock: the monitor can go on with the saved VM, and "
+                    "took %" PRId64 " ms to say so",
+                    qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - begin);
+    } else {
+        const char *why;
+
+        finish_log();           /* its last line has the reason */
+        why = rs->log_last->str;
+        if (g_str_has_prefix(why, "monitor: ")) {
+            why += strlen("monitor: ");
+        }
+        if (in_time && *why) {
+            error_setg(errp, "%s", why);
+        } else {
+            error_setg(errp, "the monitor did not say whether it can go on "
+                       "with the saved VM");
+        }
+    }
+    CPU_FOREACH(cpu) {
+        rootstock_synchronize_post_reset(cpu);
+    }
+    return rs->fits;
 }
 
 static bool take_state(void *opaque, int version, Error **errp)
@@ -4044,6 +4836,9 @@ static bool take_state(void *opaque, int version, Error **errp)
                        "fit its disk", names[i]);
             return false;
         }
+    }
+    if (!monitor_looks(saved, errp)) {
+        return false;
     }
     rs->resumes = true;
     rs->tied = true;
@@ -4145,129 +4940,33 @@ static void prepare_to_save(void)
 }
 
 /* What CPUID says there: the monitor's CPU, by get_cpuid() */
-static struct kvm_cpuid_entry2 leaf(uint32_t function)
+static Leaf leaf(uint32_t function)
 {
     for (unsigned int i = 0; i < rs->cpuid->nent; i++) {
-        if (rs->cpuid->entries[i].function == function &&
-            rs->cpuid->entries[i].index == 0) {
-            return rs->cpuid->entries[i];
+        const struct kvm_cpuid_entry2 *e = &rs->cpuid->entries[i];
+
+        if (e->function == function && e->index == 0) {
+            return (Leaf) { e->eax, e->ebx, e->ecx, e->edx };
         }
     }
-    return (struct kvm_cpuid_entry2) { };
-}
-
-/* What the monitor asks for as it starts, and ends without */
-static bool check_cpu(Error **errp)
-{
-    struct kvm_cpuid_entry2 basic = leaf(1), more = leaf(7);
-    struct kvm_cpuid_entry2 extended = leaf(0x80000001);
-    const struct { const char *name; uint32_t there; } needs[] = {
-        { "a time-stamp counter of a constant rate",
-          leaf(0x80000007).edx & 1 << 8 },
-        { "x2APIC", basic.ecx & 1 << 21 },
-        { "XSAVE", basic.ecx & 1 << 26 },
-        { "CMPXCHG16B", basic.ecx & 1 << 13 },
-        { "SSE4.2", basic.ecx & 1 << 20 },
-        { "POPCNT", basic.ecx & 1 << 23 },
-        { "PCLMULQDQ", basic.ecx & 1 << 1 },
-        { "AES", basic.ecx & 1 << 25 },
-        { "FMA", basic.ecx & 1 << 12 },
-        { "F16C", basic.ecx & 1 << 29 },
-        { "MOVBE", basic.ecx & 1 << 22 },
-        { "LZCNT", extended.ecx & 1 << 5 },
-        { "AVX2", more.ebx & 1 << 5 },
-        { "BMI1", more.ebx & 1 << 3 },
-        { "BMI2", more.ebx & 1 << 8 },
-        { "FSGSBASE", more.ebx & 1 },
-        { "SMEP", more.ebx & 1 << 7 },
-        { "SMAP", more.ebx & 1 << 20 },
-        { "NX", extended.edx & 1 << 20 },
-        { "SYSCALL", extended.edx & 1 << 11 },
-    };
-
-    for (unsigned int i = 0; i < ARRAY_SIZE(needs); i++) {
-        if (!needs[i].there) {
-            error_setg(errp, "this PC's CPU has no %s", needs[i].name);
-            return false;
-        }
-    }
-    return true;
+    return (Leaf) { };
 }
 
 /*
- * Whether macOS has run on such a CPU. This list and the table in the README of
- * Rootstock's repository are to say the same.
+ * For whole_check_once(): the file of this very CPU with the microcode that it
+ * has now, but for the test's version.
  */
-static bool cpu_was_tried(unsigned int *family, unsigned int *model)
+static char *cpu_place(void)
 {
-    struct kvm_cpuid_entry2 maker = leaf(0), basic = leaf(1);
+    g_autofree char *dir = cache_directory(), *microcode = NULL, *name = NULL;
 
-    *family = basic.eax >> 8 & 0xf;
-    *model = (basic.eax >> 4 & 0xf) | (basic.eax >> 12 & 0xf0);
-    if (*family == 0xf) {
-        *family += basic.eax >> 20 & 0xff;
+    if (!g_file_get_contents("/sys/devices/system/cpu/cpu0/microcode/version",
+                             &microcode, NULL, NULL)) {
+        microcode = g_strdup("unknown");
     }
-    if (maker.ebx == 0x68747541) {
-        /* AMD's Zen 4: Zen 3 has the same family, and no AVX-512 */
-        return *family == 0x19 && leaf(7).ebx & 1 << 16;
-    }
-    /* Intel's Core of the 13th generation */
-    return maker.ebx == 0x756e6547 && *family == 6 &&
-           (*model == 0xb7 || *model == 0xba || *model == 0xbf);
-}
-
-/*
- * For `check=`: a sentence, and 0 it can, 1 it can't, 2 nobody knows. The check
- * is `abi`, of the monitor's file alone, `on`, or the macOS that is to run.
- */
-static G_NORETURN void tell_check(Error *err)
-{
-    /* 14 and 15 have run on AMD's Zen 4, and not on Intel yet. */
-    static const char *const macos[] = { "14", "15", "26", "27" };
-    unsigned int family, model;
-    size_t major = strcspn(rs->check, ".");
-    bool tried = !strcmp(rs->check, "on"), cpu_known;
-    Whole whole;
-
-    for (unsigned int i = 0; i < ARRAY_SIZE(macos); i++) {
-        tried |= major == strlen(macos[i]) &&
-                 !strncmp(rs->check, macos[i], major);
-    }
-    if (err) {
-        printf("Rootstock can't run here: %s\n", error_get_pretty(err));
-        exit(1);
-    }
-    if (!strcmp(rs->check, "abi")) {
-        printf("This monitor and this QEMU go together: both speak version %u "
-               "of the interface\n", MONITOR_VERSION);
-        exit(0);
-    }
-    cpu_known = cpu_was_tried(&family, &model);
-    whole = cpu_known ? WHOLE : whole_check();
-    if (whole == WHOLE_TORN) {
-        printf("Rootstock can't run here: this PC's CPU (family %u, model %u) "
-               "shows values that are half written\n", family, model);
-        exit(1);
-    }
-    if (whole == WHOLE_UNKNOWN) {
-        printf("Rootstock finds all it needs here, but its test of this CPU "
-               "(family %u, model %u) had no two processors to itself\n",
-               family, model);
-        exit(2);
-    }
-    if (!tried) {
-        printf("Rootstock can run here, but nobody has tried macOS %s on it\n",
-               rs->check);
-        exit(2);
-    }
-    if (cpu_known) {
-        printf("Rootstock can run here\n");
-    } else {
-        printf("Rootstock can run here: nobody has tried it on such a CPU "
-               "(family %u, model %u), and its own test found nothing wrong\n",
-               family, model);
-    }
-    exit(0);
+    name = g_strdup_printf("%08x-%08x-%s", leaf(0).ebx, leaf(1).eax,
+                           g_strstrip(microcode));
+    return g_build_filename(dir, "cpus", name, NULL);
 }
 
 static int rootstock_init_machine(AccelState *as, MachineState *ms)
@@ -4282,6 +4981,7 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     accel_blocker_init();
     qemu_mutex_init(&rs->log_lock);
     qemu_cond_init(&rs->park_cond);
+    rs->widen = qemu_bh_new(widen, NULL);
     qemu_add_vm_change_state_handler_prio(state_changed, NULL, INT_MAX);
     add_stats_callbacks(STATS_PROVIDER_KVM, query_stats, query_stats_schemas);
     /* The debugger may look, but not step: it is not let in without this. */
@@ -4290,6 +4990,7 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     qemu_mutex_init(&rs->own->lock);
     qemu_cond_init(&rs->own->cond);
     rs->log_line = g_string_new(NULL);
+    rs->log_last = g_string_new(NULL);
     qemu_mutex_init(&rs->slots_lock);
     rs->slots = g_array_new(false, true, sizeof(Slot));
     rs->add = g_array_new(false, true, sizeof(MemoryRegionSection));
@@ -4302,18 +5003,18 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
     }
     if (rs->check && !strcmp(rs->check, "abi")) {
         load_monitor(&err);
-        tell_check(err);
+        tell_check(rs->check, leaf, NULL, err);
     }
     if (!load_monitor(&err) || !check_clock(&err) || !open_kvm(&err) ||
-        !get_cpuid(&err) || !check_cpu(&err)) {
+        !get_cpuid(&err) || !check_cpu(leaf, &err)) {
         if (rs->check) {
-            tell_check(err);
+            tell_check(rs->check, leaf, NULL, err);
         }
         error_reportf_err(err, "rootstock: ");
         return -EINVAL;
     }
     if (rs->check) {
-        tell_check(NULL);
+        tell_check(rs->check, leaf, cpu_place(), NULL);
     }
     prepare_to_save();
     /* KVM maps it by large pages only where both addresses are multiples. */
@@ -4330,6 +5031,8 @@ static int rootstock_init_machine(AccelState *as, MachineState *ms)
                        QEMU_THREAD_DETACHED);
     set_slot(0, 0, LOW_SIZE, rs->low, 0);
     g_array_append_val(rs->slots, low);
+    qemu_thread_create(&thread, "rootstock-watch", watch_thread, NULL,
+                       QEMU_THREAD_DETACHED);
     qemu_add_exit_notifier(&notifier);
     store_open(ms);
     memory_listener_register(&rootstock_listener, &address_space_memory);

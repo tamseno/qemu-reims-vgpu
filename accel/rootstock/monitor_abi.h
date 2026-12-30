@@ -21,12 +21,21 @@
 #define MONITOR_STATE_LEN 0x40000
 /* In own_cpus of the image: KVM's leaves of CPUID may be at 0x40000100. */
 #define MONITOR_FINDS_KVM 0x100
+/* There as well: it knows looks_only of the boot's. */
+#define MONITOR_LOOKS 0x200
+/* And there: it knows cpu_numbers of the boot's. */
+#define MONITOR_NUMBERS_CPUS 0x400
+/* And there: it knows midr of the boot's. One without this shows its own number, whatever stands there. */
+#define MONITOR_NAMES_CPU 0x1000
+/* In cpu_numbers of the boot: CPU n is n % 16 in affinity 0 and n / 16 in affinity 1, or n in affinity 0. */
+#define MONITOR_CPUS_BY_16 0
+#define MONITOR_CPUS_IN_A_ROW 1
 
 typedef struct MonitorImageHeader {
     uint8_t jump[8];
     uint64_t magic;
     uint32_t version;
-    /* How many vCPUs of its own it has work for, 0 or 1, and MONITOR_FINDS_KVM. */
+    /* How many vCPUs of its own it has work for, 0 or 1, and MONITOR_FINDS_KVM and MONITOR_LOOKS. */
     uint32_t own_cpus;
     uint64_t memory;
 } MonitorImageHeader;
@@ -68,7 +77,9 @@ typedef struct MonitorBoot {
     uint64_t gicd;
     uint64_t gicr;
     uint64_t store_len;
-    uint64_t reserved;
+    /* Not 0: only look whether the machine can go on from `state`, and make the call "fits" or "no state". */
+    uint32_t looks_only;
+    uint32_t cpu_numbers;
     MonitorSpan firmware;
     MonitorEngine engine;
     MonitorSpan state;
@@ -76,7 +87,18 @@ typedef struct MonitorBoot {
     uint32_t own_cpus;
     /* Not 0 where the CPU leaves the machine for mwait and mwaitx: KVM did not take KVM_X86_DISABLE_EXITS_MWAIT. */
     uint32_t mwait_leaves;
+    /* MONITOR_WIDE, MONITOR_MAY_WIDEN or MONITOR_WIDE_SECOND; 0: only kernels with 47 bits of address in each half. */
+    uint32_t wide;
+    /* What MIDR_EL1 reads, or 0 for the monitor's own number. A machine that goes on from `state` keeps the one that it has shown. */
+    uint32_t midr;
 } MonitorBoot;
+
+/* The ARM kernel may use 48 bits of address in each half. All that this costs falls on such machines alone. */
+#define MONITOR_WIDE 1u
+/* It isn't so yet, and the VMM knows MONITOR_CALL_WIDER. */
+#define MONITOR_MAY_WIDEN 2u
+/* Wide too, with the ARM kernel's half 512 GiB lower in x86's addresses. */
+#define MONITOR_WIDE_SECOND 3u
 
 #define MONITOR_LOG_LEN (16384 - 496)
 
@@ -160,20 +182,27 @@ enum MonitorCall {
     MONITOR_CALL_REFUSED = 9,
     /* place << 8 | count << 16 | this */
     MONITOR_CALL_READ = 10,
+    MONITOR_CALL_FITS = 11,
+    /* The kernel wants 48 bits of address and `wide` is MONITOR_MAY_WIDEN: suspend the machine, and go on from there with MONITOR_WIDE. Or it is MONITOR_WIDE already: the same, with
+       MONITOR_WIDE_SECOND. */
+    MONITOR_CALL_WIDER = 12,
 };
 
 static_assert(sizeof(MonitorImageHeader) == 32, "MonitorImageHeader");
-static_assert(sizeof(MonitorBoot) == 392, "MonitorBoot");
+static_assert(sizeof(MonitorBoot) == 400, "MonitorBoot");
 static_assert(offsetof(MonitorBoot, image) == 16, "image");
 static_assert(offsetof(MonitorBoot, shared) == 64, "shared");
 static_assert(offsetof(MonitorBoot, low_base) == 96, "low_base");
 static_assert(offsetof(MonitorBoot, tsc_hz) == 128, "tsc_hz");
 static_assert(offsetof(MonitorBoot, gicr) == 152, "gicr");
 static_assert(offsetof(MonitorBoot, store_len) == 160, "store_len");
+static_assert(offsetof(MonitorBoot, looks_only) == 168, "looks_only");
 static_assert(offsetof(MonitorBoot, engine) == 192, "engine");
 static_assert(offsetof(MonitorBoot, state) == 368, "state");
 static_assert(offsetof(MonitorBoot, own_cpus) == 384, "own_cpus");
 static_assert(offsetof(MonitorBoot, mwait_leaves) == 388, "mwait_leaves");
+static_assert(offsetof(MonitorBoot, wide) == 392, "wide");
+static_assert(offsetof(MonitorBoot, midr) == 396, "midr");
 static_assert(sizeof(MonitorEngineKey) == 40, "MonitorEngineKey");
 static_assert(offsetof(MonitorEngine, key) == 16, "key");
 static_assert(sizeof(MonitorShared) == 16384, "MonitorShared");

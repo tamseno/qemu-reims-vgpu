@@ -9,9 +9,12 @@ qemu=$1
 shift
 dir=$(mktemp -d)
 trap 'rm -r "$dir"' EXIT
+# What this host doesn't let us try. The end says so.
+left=
 # --emit-relocs shows an absolute address, which would be wrong where it runs.
 build() {
-${CC:-cc} -DFINDS_KVM=$1 -std=gnu11 -O2 -Wall -Wextra \
+${CC:-cc} -DFINDS_KVM=$1 -DLOOKS=${2:-1} -DNUMBERS=${3:-1} \
+    -DNAMES=${4:-1} -std=gnu11 -O2 -Wall -Wextra \
     -Wno-unused-parameter -ffreestanding \
     -fpie -fcf-protection=none -fno-stack-protector \
     -fno-asynchronous-unwind-tables -fno-jump-tables -mno-red-zone \
@@ -59,6 +62,9 @@ fi
 # one, and others have Hyper-V's call from Linux 5.17 on.
 run -monitor none "$@"
 grep -q "all tests passed" "$dir/log"
+if grep "vCPUs hang\|not in its memory" "$dir/log"; then
+    exit 1
+fi
 if grep "the TLB of one that waits\|a flush by call" "$dir/log"; then
     exit 1
 fi
@@ -68,6 +74,8 @@ run -monitor none "$@"
 grep -q "all tests passed" "$dir/log"
 if [ "$(printf '5.17\n%s\n' "$(uname -r)" | sort -V | head -1)" = 5.17 ]; then
     grep -q "a flush by call" "$dir/log"
+else
+    left="$left; a flush by call"
 fi
 # The monitor is told at each start and reset whether mwait leaves the machine.
 told() {
@@ -110,7 +118,13 @@ want=$(((have - 4096) / 4 * 2))
 grep -q "the monitor may use $want MiB" "$dir/log"
 # It has the first part of its heap before the guest has any memory: 512 MiB, or
 # what the host finds in 300 ms.
-grep -q "It has [1-9][0-9]* MiB from the start" "$dir/log"
+if grep -q "It has 0 MiB from the start" "$dir/log" &&
+    [ "$(awk '/zone/ && !/DMA / { for (i = 14; i <= NF; i++) n += $i }
+              END { print n + 0 }' /proc/buddyinfo)" -lt 64 ]; then
+    left="$left; large pages at the start: the host has hardly any free piece of 2 MiB"
+else
+    grep -q "It has [1-9][0-9]* MiB from the start" "$dir/log"
+fi
 # None of the thousands that were asked for is forgotten.
 grep "MiB of the translation file ahead.* 0 asks were too many" "$dir/log"
 # The end of each run of data in the file is looked for once, however many
@@ -138,8 +152,10 @@ echo "$looks looks for the end of $runs runs of data"
 test "$looks" -ge 1
 test "$looks" -le $((runs * 3))
 mv "$dir/log.looks" "$dir/log"
+# As QEMU counts them. nproc also takes a limit of the control group for fewer.
+cpus=$(python3 -c 'import os; print(len(os.sched_getaffinity(0)))')
 own=0
-[ "$(nproc)" -le 4 ] || own=1
+[ "$cpus" -le 4 ] || own=1
 grep -q "start 2, $own vCPUs of the monitor's own" "$dir/log"
 if [ "$machine" = vmapple ]; then
     grep -q "AES engine at 0x0*30220000, SPI 18, 3 keys" "$dir/log"
@@ -168,8 +184,14 @@ wait $!
 grep -q "all tests passed" "$dir/log"
 grep -q "translation file .* could not be read" "$dir/log"
 
-# Saving, migrating and loading a VM
-python3 "$here/save.py" "$dir/saved" "$qemu" -M "$machine" \
+# Saving, migrating and loading a VM, also with a monitor that can't say
+# beforehand whether it would go on with one
+build 1 0
+mv "$dir/monitor.bin" "$dir/older.bin"
+build 1
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/marks.c" -o "$dir/marks.so" -ldl
+python3 "$here/save.py" "$dir/saved" "$dir/older.bin" "$dir/marks.so" \
+    "$qemu" -M "$machine" \
     -accel rootstock,monitor="$dir/monitor.bin",x-x0= \
     -m 1G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 
@@ -210,7 +232,9 @@ python3 "$here/pages.py" "$dir/pages.so" "$dir" "$qemu" -M "$machine" \
     -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 
 # A vCPU that takes no interrupts and works is one that hangs.
-python3 "$here/alive.py" "$qemu" \
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/stuck.c" \
+    -o "$dir/stuck.so" -ldl
+python3 "$here/alive.py" "$dir/stuck.so" "$dir/monitor.bin" "$qemu" \
     -M "$machine" -accel rootstock,monitor="$dir/monitor.bin",x-x0= \
     -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 
@@ -238,11 +262,65 @@ while os.path.exists(sys.argv[1]) and time.monotonic() < begin + 60:
     time.sleep(0.0005)
 EOF
 : > "$dir/log"
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/around.c" \
+    -o "$dir/around.so" -ldl
+export LD_PRELOAD="$dir/around.so"
 run -monitor none "$@"
+unset LD_PRELOAD
 mv "$dir/store" "$dir/read"
 wait $!
 grep -q "all tests passed" "$dir/log"
 grep "reads of the translation file\|came too early\|longest call" "$dir/log"
+# What was read before and is missing again gets less than a whole block.
+if ! grep -q "5000 of 5000 reads were done by the first" "$dir/log"; then
+    grep "read around: [1-9][0-9]* whole blocks and [1-9]" "$dir/log"
+fi
+# Where a file system can't read without waiting, but all is in memory, a vCPU
+# still reads it at once. And none waits for what isn't: here that is half a
+# second, first on such a file system, then on one whose way to read without
+# waiting does wait where a page isn't there. What was written can only be lost
+# once the disk has it.
+${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/late.c" -o "$dir/late.so" -ldl
+for LATE in there any ahead; do
+    export LATE
+    rm -f "$dir/store"
+    python3 - "$dir/store" <<'EOF' &
+import os
+import sys
+import time
+
+begin = time.monotonic()
+while not os.path.exists(sys.argv[1]) and time.monotonic() < begin + 20:
+    time.sleep(0.01)
+fd = os.open(sys.argv[1], os.O_RDONLY)
+while os.path.exists(sys.argv[1]) and time.monotonic() < begin + 60:
+    os.fdatasync(fd)
+    time.sleep(0.01)
+EOF
+    export LD_PRELOAD="$dir/late.so"
+    run -monitor none "$@"
+    unset LD_PRELOAD
+    rm -f "$dir/store"
+    wait $!
+    grep -q "all tests passed" "$dir/log"
+    longest=$(sed -n 's/.*the longest call for reads took \([0-9]*\) ns.*/\1/p' \
+        "$dir/log" | sort -n | tail -n 1)
+    echo "$longest ns at most for a call, with reads that wait: $LATE"
+    test "$longest" -lt 250000000
+    first=$(sed -n \
+        's/.* \([0-9]*\) of 5000 reads were done by the first.*/\1/p' "$dir/log")
+    echo "$first of 5000 reads were done by the first call"
+    if [ "$LATE" = there ]; then
+        test "$first" -ge 4750
+    fi
+done
+# Not each host has such a file system.
+if grep -q "file are tried without waiting" "$dir/log"; then
+    grep "of 5000 reads were done by the first" "$dir/log"
+    if grep "5000 of 5000 reads were done by the first" "$dir/log"; then
+        exit 1
+    fi
+fi
 # A call for a place that has no read stops the machine.
 limit=,x-x0=7
 {
@@ -271,6 +349,43 @@ tail -n 1 "$dir/log" | grep "rootstock: this machine can't run that system"
 limit=
 rm "$dir/store"
 
+# The monitor hears how the CPUs are numbered. That matters for more than 16, and
+# one that doesn't know it gets no machine that numbers them in a row.
+row=0
+[ "$machine" = virt ] || row=1
+for of in "16 1 in way 0" "17 1 in way $row" "16 0 in way 0" "17 0 "; do
+    cpus=${of%% *} said=${of#* } knows=${said%% *} said=${said#* }
+    build 1 1 "$knows"
+    if [ -z "$said" ]; then
+        said="in way 0"
+        [ "$row" = 0 ] || said="too old for more than 16 vCPUs"
+    fi
+    if timeout 60 "$qemu" -M "$machine" -m 4G -smp "$cpus" -display none \
+        -accel rootstock,monitor="$dir/monitor.bin",x-x0=8 -monitor none \
+        -serial none -bios "$dir/firmware.bin" "$@" > "$dir/log" 2>&1; then
+        exit 1
+    fi
+    grep "$said" "$dir/log"
+done
+
+# And it hears what MIDR_EL1 is to read: 0 where nobody has said it, for its own.
+# One that doesn't know it runs all the same.
+name=0x0
+[ "$machine" = virt ] || name=0x610f0000
+for of in "1 $name max" "1 0x410fd490 max,midr=0x410fd490" "0 0x41 max,midr=65"
+do
+    knows=${of%% *} cpu=${of##* } said=${of#* }
+    build 1 1 1 "$knows"
+    if timeout 60 "$qemu" -M "$machine" -m 4G -smp 4 -display none -cpu "$cpu" \
+        -accel rootstock,monitor="$dir/monitor.bin",x-x0=8 -monitor none \
+        -serial none -bios "$dir/firmware.bin" "$@" > "$dir/log" 2>&1; then
+        exit 1
+    fi
+    grep "name is to be ${said% *}\$" "$dir/log"
+    test $(grep -c "gives the guest a CPU number" "$dir/log") = $((1 - knows))
+done
+build 1
+
 # A host that has given up the CPU's counter is refused, by its name for time.
 # Not everyone may stand in for that file.
 clock=/sys/devices/system/clocksource/clocksource0/current_clocksource
@@ -289,7 +404,7 @@ EOF
         exit 1
     fi
 else
-    echo "the refusal of a bad clock was not tried"
+    left="$left; the refusal of a bad clock"
 fi
 
 # Reads of the translation file store no time of access, and somebody else's
@@ -326,7 +441,7 @@ if unshare --map-auto --map-root-user chown 1:1 "$dir/time" 2>/dev/null; then
     test $((flags & 01000000)) = 0
     test "$(stat -c %s "$dir/time")" -gt 0
 else
-    echo "the translation file of somebody else was not tried"
+    left="$left; the translation file of somebody else"
 fi
 rm "$dir/time"
 
@@ -429,4 +544,6 @@ if [ "$machine" = virt ]; then
         -device ivshmem-plain,memdev=memory,addr=3 "$@" 2>&1 | tee "$dir/log"
     grep -q "all tests passed" "$dir/log"
 fi
-echo "all checks passed"
+echo "all that was tried in tests/rootstock passed"
+[ -z "$left" ] || echo "not tried: ${left#; }"
+echo "not tried: tests/unit/test-rootstock-*, which a build with --enable-tests has"

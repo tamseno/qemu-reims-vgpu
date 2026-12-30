@@ -23,6 +23,12 @@
  */
 #define WAIT_LONG_NS (VCPU_GATE_WAIT_LONG_MS * (int64_t)SCALE_MS)
 
+/* So late the guest's time of day may be by what its clocks left out. In ns */
+#define CLOCK_LATE_MAX (NANOSECONDS_PER_SECOND / 2)
+
+/* So many holds that ran out are said, each */
+#define RAN_OUT_SAID_MAX 16
+
 static struct {
     /* Whether vcpu_gate_init ran: the fields below are made */
     bool made;
@@ -45,9 +51,11 @@ static struct {
     bool overrun;
     /* When the guest was seen still by the holds that last, or 0 */
     int64_t still_since;
-    /* When @stop had the clocks stand since then, or 0; whether it failed */
+    /* When @stop had the clocks stand since then, or 0 */
     int64_t stopped_since;
+    /* Whether it failed the last time, and when it is asked again */
     bool stop_failed;
+    int64_t stop_again;
     /* All that @leave_out was told of */
     int64_t left_out;
     QLIST_HEAD(, VcpuGateSlot) slots;
@@ -173,9 +181,56 @@ static int64_t vcpu_gate_seen(const VcpuGateSlot *slot, int64_t now)
 /* Whether the guest's clocks can leave out a hold. With the lock held */
 static bool vcpu_gate_has_clock(void)
 {
-    /* Else nothing would put the guest's time of day right. */
-    return gate.stopped_since ||
-        (gate.leave_out && !gate.stop_failed && qemu_guest_sets_clock());
+    return gate.stopped_since || (gate.leave_out && !gate.stop_failed);
+}
+
+/*
+ * How long the guest stands still before its clocks do, in ns. Where nothing
+ * puts its time of day right, only a hold its kernel might not bear is left out
+ */
+static int64_t vcpu_gate_stop_after(void)
+{
+    return qemu_guest_sets_clock() ? gate.stop_after :
+        MAX(gate.stop_after, VCPU_GATE_SEEN_MS * SCALE_MS);
+}
+
+/*
+ * When the clocks of the guest, which stands still, are to stand. A vCPU has
+ * waited already: by holds before, and for the last one to leave the guest. So
+ * the one that has seen the most counts, and not this hold alone.
+ */
+static int64_t vcpu_gate_stop_at(void)
+{
+    int64_t at = gate.still_since + vcpu_gate_stop_after();
+    VcpuGateSlot *slot;
+
+    QLIST_FOREACH(slot, &gate.slots, next) {
+        if (slot->waits_since) {
+            at = MIN(at, slot->waits_since + slot->left_out +
+                     VCPU_GATE_SEEN_MS * SCALE_MS);
+        }
+    }
+    return MAX(at, gate.stop_again);
+}
+
+/*
+ * Whether clocks that nothing has stand are to leave out what the guest stood
+ * still for until @now: it, or what a vCPU has seen with it, is long. With the
+ * lock held
+ */
+static bool vcpu_gate_is_long(int64_t now)
+{
+    VcpuGateSlot *slot;
+
+    if (now - gate.still_since >= VCPU_GATE_SEEN_MS * SCALE_MS) {
+        return true;
+    }
+    QLIST_FOREACH(slot, &gate.slots, next) {
+        if (vcpu_gate_seen(slot, now) >= VCPU_GATE_SEEN_MS * SCALE_MS) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Since when a hold has the guest's clocks stand, or @now where none does */
@@ -187,8 +242,7 @@ static int64_t vcpu_gate_clocks_stand(int64_t now)
     if (gate.stop) {
         return gate.stopped_since ? gate.stopped_since : now;
     }
-    return now - gate.still_since >= VCPU_GATE_SEEN_MS * SCALE_MS ?
-        gate.still_since : now;
+    return vcpu_gate_is_long(now) ? gate.still_since : now;
 }
 
 /* The guest, which stood still, is about to go on. With the lock held */
@@ -203,18 +257,12 @@ static void vcpu_gate_goes_on(void)
     if (!gate.still_since) {
         return;
     }
+    tell = gate.stop || vcpu_gate_is_long(now);
     gate.still_since = 0;
     gate.stopped_since = 0;
     gate.stop_failed = false;
-    if (!has_clock || !from) {
-        return;
-    }
-    tell = gate.stop || now - from >= VCPU_GATE_SEEN_MS * SCALE_MS;
-    QLIST_FOREACH(slot, &gate.slots, next) {
-        tell = tell ||
-            vcpu_gate_seen(slot, now) >= VCPU_GATE_SEEN_MS * SCALE_MS;
-    }
-    if (!tell) {
+    gate.stop_again = 0;
+    if (!has_clock || !from || !tell) {
         return;
     }
     gate.leave_out(now - from);
@@ -232,8 +280,10 @@ static void vcpu_gate_goes_on(void)
  */
 static bool vcpu_gate_wait(VcpuGateSlot *slot)
 {
+    static unsigned int said;
     int64_t left, now, stop_in, ran_out = 0;
-    bool goes;
+    const char *clocks = "";
+    bool goes, say = false;
 
     qemu_mutex_lock(&gate.lock);
     if (!slot->waits_since) {
@@ -249,21 +299,25 @@ static bool vcpu_gate_wait(VcpuGateSlot *slot)
         }
         if (left <= 0) {
             ran_out = now - slot->waits_since;
+            clocks = vcpu_gate_has_clock() ? "" : gate.stop_failed ?
+                " while its clocks do not stop" : " while its clocks go on";
+            say = said < RAN_OUT_SAID_MAX;
+            said += say;
             vcpu_gate_goes_on();
             put_back_vcpus();
             gate.overrun = true;
             qemu_cond_broadcast(&gate.go);
             break;
         }
-        if (gate.stop && !gate.stopped_since && vcpu_gate_has_clock()) {
+        if (gate.stop && !gate.stopped_since) {
             /* Where a vCPU is still in the guest: look again soon. */
-            stop_in = gate.still_since ?
-                gate.still_since + gate.stop_after - now : SCALE_MS;
+            stop_in = gate.still_since ? vcpu_gate_stop_at() - now : SCALE_MS;
             if (stop_in <= 0) {
-                if (gate.stop()) {
-                    gate.stopped_since = get_clock();
+                gate.stop_failed = !gate.stop();
+                if (gate.stop_failed) {
+                    gate.stop_again = get_clock() + SCALE_MS;
                 } else {
-                    gate.stop_failed = true;
+                    gate.stopped_since = get_clock();
                 }
                 continue;
             }
@@ -279,9 +333,10 @@ static bool vcpu_gate_wait(VcpuGateSlot *slot)
     }
     qemu_mutex_unlock(&gate.lock);
     /* Without the lock: this blocks where the log's disk or reader is late. */
-    if (ran_out) {
-        error_report_once("the guest was held for %" PRId64 " ms, and runs on: "
-                          "a write of its own may be lost", ran_out / SCALE_MS);
+    if (say) {
+        error_report("the guest was held for %" PRId64 " ms, the most it can be"
+                     "%s, and runs on: a write of its own may be lost",
+                     ran_out / SCALE_MS, clocks);
     }
     return goes;
 }
@@ -428,4 +483,19 @@ int64_t vcpu_gate_left_out(void)
     ns = gate.left_out;
     qemu_mutex_unlock(&gate.lock);
     return ns;
+}
+
+bool vcpu_gate_clock_is_late(const int64_t *told)
+{
+    return qemu_guest_sets_clock() &&
+        vcpu_gate_left_out() - qatomic_read(told) >= CLOCK_LATE_MAX;
+}
+
+bool vcpu_gate_note_told(int64_t *told)
+{
+    if (!qemu_guest_sets_clock()) {
+        return false;
+    }
+    qatomic_set(told, vcpu_gate_left_out());
+    return true;
 }

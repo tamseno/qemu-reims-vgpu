@@ -36,8 +36,9 @@ typedef struct Vcpu {
     /* How long one exit of the vCPU's takes from now, in ms, once */
     int long_exit_ms;
     bool in_long_exit;
-    /* Whether it stays in its run call, whatever kicks it */
+    /* Whether it stays in its run call, whatever kicks it, and does now */
     bool stuck;
+    bool stays;
     /* Whether it is asked something, as by run_on_cpu(). By big_lock */
     bool asked;
     /* What its clock showed last */
@@ -53,8 +54,9 @@ static QemuCond answered;
 static int64_t left_out;
 static unsigned int left_out_times;
 static int64_t left_out_last;
-/* How often they were told to stand */
+/* How often they were told to stand, and when last */
 static unsigned int stops;
+static int64_t stopped_at;
 /* Whether the guest sets its time of day itself */
 static bool sets_clock = true;
 
@@ -98,8 +100,10 @@ static void run(Vcpu *vcpu, int exit_after)
     }
     read_clock(vcpu);
     while (qatomic_read(&vcpu->stuck)) {
+        qatomic_set(&vcpu->stays, true);
         g_usleep(100);
     }
+    qatomic_set(&vcpu->stays, false);
 }
 
 static void *vcpu_thread(void *opaque)
@@ -619,6 +623,7 @@ static void test_priorities_are_put_back(void)
 static bool clocks_stop(void)
 {
     stops++;
+    qatomic_set(&stopped_at, get_clock());
     return true;
 }
 
@@ -626,6 +631,12 @@ static bool clocks_do_not_stop(void)
 {
     stops++;
     return false;
+}
+
+/* The hypervisor says no three times at each hold, and then yes. */
+static bool clocks_stop_late(void)
+{
+    return !(++stops % 4);
 }
 
 static void clocks_leave_out(int64_t ns)
@@ -725,19 +736,22 @@ static void test_clocks_leave_out_one_that_runs_out(void)
     vcpu_gate_set_clock(0, NULL, NULL);
 }
 
-/* Where the clocks do not stand a hold runs out as without them. */
-static void clocks_do_not_leave_out(bool (*stop)(void), unsigned int asks)
+/*
+ * Where the clocks do not stand a hold runs out as without them, and they are
+ * asked for again until then.
+ */
+static void test_clocks_that_do_not_stand(void)
 {
     unsigned int times, stopped;
 
-    vcpu_gate_set_clock(10, stop, clocks_leave_out);
+    vcpu_gate_set_clock(10, clocks_do_not_stop, clocks_leave_out);
     start();
     hold();
     times = left_out_times;
     stopped = stops;
     g_usleep(WAIT_MS * 2 * 1000);
     g_assert_false(vcpu_gate_release());
-    g_assert_cmpuint(stops, ==, stopped + asks);
+    g_assert_cmpuint(stops, >, stopped + 1);
     g_assert_cmpuint(left_out_times, ==, times);
     look_at_priorities();
     all_go_on(-1);
@@ -745,18 +759,197 @@ static void clocks_do_not_leave_out(bool (*stop)(void), unsigned int asks)
     vcpu_gate_set_clock(0, NULL, NULL);
 }
 
-static void test_clocks_that_do_not_stand(void)
+/* A hold past the shorter wait lasts, and the guest's clocks leave it out. */
+static void a_long_hold_lasts(bool (*stop)(void))
 {
-    clocks_do_not_leave_out(clocks_do_not_stop, 1);
+    unsigned int times;
+
+    vcpu_gate_set_clock(10, stop, clocks_leave_out);
+    stops = 0;
+    start();
+    hold();
+    times = left_out_times;
+    g_usleep(WAIT_MS * 2 * 1000);
+    g_assert_true(vcpu_gate_release());
+    g_assert_cmpuint(left_out_times, ==, times + 1);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
 }
 
-/* Nor do they for a guest whose time of day would stay late. */
+/* One no of the hypervisor's does not cut a hold short. */
+static void test_clocks_that_stand_late(void)
+{
+    a_long_hold_lasts(clocks_stop_late);
+}
+
+/*
+ * Nor does a guest that has not said, or not yet, that it sets its time of day:
+ * a new macOS on Windows lost a hold that way. Its clocks show what it bears.
+ */
 static void test_a_guest_that_does_not_set_its_clock(void)
 {
+    unsigned int times, shorts = 0, told = 0;
+    int64_t since;
+    int i;
+
     qatomic_set(&sets_clock, false);
-    clocks_do_not_leave_out(clocks_stop, 0);
-    clocks_do_not_leave_out(NULL, 0);
+    a_long_hold_lasts(clocks_stop);
+    a_long_hold_lasts(NULL);
+
+    vcpu_gate_set_clock(10, clocks_stop, clocks_leave_out);
+    start();
+    for (i = 0; i < 50; i++) {
+        times = left_out_times;
+        since = hold();
+        g_usleep(20000);
+        g_assert_true(vcpu_gate_release());
+        if (get_clock() - since < 40 * SCALE_MS) {
+            shorts++;
+            told += left_out_times - times;
+        }
+        g_usleep(5000);
+    }
+    /* As for a guest that does: a vCPU may still wait for the hold before. */
+    g_assert_cmpuint(told, <=, shorts / 2);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
     qatomic_set(&sets_clock, true);
+}
+
+static void *lets_go(void *opaque)
+{
+    g_usleep(30000);
+    qatomic_set(&vcpus[5].stuck, false);
+    return NULL;
+}
+
+/*
+ * Holds the guest, which a vCPU leaves 30 ms later than the others, or later
+ * still: those wait meanwhile. Returns when the hold was asked for.
+ */
+static int64_t hold_that_one_leaves_late(void)
+{
+    QemuThread thread;
+    int64_t since;
+
+    for (;;) {
+        qatomic_set(&vcpus[5].stuck, true);
+        while (!qatomic_read(&vcpus[5].stays)) {
+            kick(&vcpus[5]);
+            g_usleep(100);
+        }
+        qemu_thread_create(&thread, "lets-go", lets_go, NULL,
+                           QEMU_THREAD_JOINABLE);
+        since = hold();
+        qemu_thread_join(&thread);
+        if (get_clock() - since >= 30 * SCALE_MS) {
+            return since;
+        }
+        /* The first was refused, and another began later. */
+        release(since);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * The guest's kernel sees its CPUs wait for 50 ms and no more: what they waited
+ * for before the last of them left the guest counts. So the clocks stand sooner
+ * than 50 ms after that.
+ */
+static void test_clocks_stand_in_time(void)
+{
+    int64_t held, since, stood, least = INT64_MAX;
+    unsigned int stopped;
+    int i;
+
+    qatomic_set(&sets_clock, false);
+    vcpu_gate_set_clock(10, clocks_stop, clocks_leave_out);
+    start();
+    for (i = 0; i < 20; i++) {
+        since = hold_that_one_leaves_late();
+        held = get_clock();
+        stopped = qatomic_read(&stops);
+        g_usleep(100000);
+        /* On a busy host they may have been told before this looked. */
+        stood = qatomic_read(&stopped_at);
+        if (release(since) && qatomic_read(&stops) == stopped + 1) {
+            least = MIN(least, stood - held);
+        }
+        g_usleep(5000);
+    }
+    /* 20 ms, and what the host takes to have a thread run */
+    g_assert_cmpint(least, <, 40 * SCALE_MS);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
+    qatomic_set(&sets_clock, true);
+}
+
+/*
+ * What the clocks are to leave out of a hold that lasts is no wait to a hold
+ * that joins it, also where only the vCPUs' wait before makes it a long one.
+ */
+static void test_a_hold_joins_one_that_is_left_out(void)
+{
+    int64_t held, since;
+    int i, asked = 0, joined = 0;
+    bool joins;
+
+    vcpu_gate_set_clock(10, NULL, clocks_leave_out);
+    start();
+    for (i = 0; i < 200 && asked < 20; i++) {
+        since = hold_that_one_leaves_late();
+        held = get_clock();
+        /* The vCPUs have seen more than a quarter of WAIT_MS then. */
+        while (get_clock() - since < 70 * SCALE_MS) {
+            g_usleep(500);
+        }
+        joins = vcpu_gate_hold();
+        if (get_clock() - held < 48 * SCALE_MS) {
+            asked++;
+            joined += joins;
+        }
+        if (joins) {
+            release(since);
+        }
+        release(since);
+        g_usleep(5000);
+    }
+    /* A vCPU whose thread got no CPU may still wait for a hold before. */
+    g_assert_cmpint(joined, >, asked / 2);
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
+}
+
+/*
+ * A guest that does not set its time of day yet is not told to, and not noted
+ * as told: the first hold after it does tells it of all that was left out.
+ */
+static void test_a_late_clock_is_told_to_who_listens(void)
+{
+    int64_t told = vcpu_gate_left_out(), before = told;
+
+    qatomic_set(&sets_clock, false);
+    vcpu_gate_set_clock(10, NULL, clocks_leave_out);
+    start();
+    while (vcpu_gate_left_out() - before < NANOSECONDS_PER_SECOND / 2) {
+        release_after(hold(), 200000);
+        g_assert_false(vcpu_gate_clock_is_late(&told));
+        g_assert_false(vcpu_gate_note_told(&told));
+        g_assert_cmpint(told, ==, before);
+        g_usleep(5000);
+    }
+    qatomic_set(&sets_clock, true);
+    g_assert_true(vcpu_gate_clock_is_late(&told));
+    g_assert_true(vcpu_gate_note_told(&told));
+    g_assert_cmpint(told, ==, vcpu_gate_left_out());
+    g_assert_false(vcpu_gate_clock_is_late(&told));
+    all_go_on(-1);
+    finish();
+    vcpu_gate_set_clock(0, NULL, NULL);
 }
 
 int main(int argc, char **argv)
@@ -792,7 +985,15 @@ int main(int argc, char **argv)
                     test_clocks_leave_out_one_that_runs_out);
     g_test_add_func("/vcpu-gate/clocks-that-do-not-stand",
                     test_clocks_that_do_not_stand);
+    g_test_add_func("/vcpu-gate/clocks-that-stand-late",
+                    test_clocks_that_stand_late);
     g_test_add_func("/vcpu-gate/a-guest-that-does-not-set-its-clock",
                     test_a_guest_that_does_not_set_its_clock);
+    g_test_add_func("/vcpu-gate/clocks-stand-in-time",
+                    test_clocks_stand_in_time);
+    g_test_add_func("/vcpu-gate/a-hold-joins-one-that-is-left-out",
+                    test_a_hold_joins_one_that_is_left_out);
+    g_test_add_func("/vcpu-gate/a-late-clock-is-told-to-who-listens",
+                    test_a_late_clock_is_told_to_who_listens);
     return g_test_run();
 }

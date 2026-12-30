@@ -11,11 +11,14 @@
  * With FILL it writes to the translation file until it is ended: slow.py.
  * With MISTAKE it calls for a read that there is none of, and with FOREIGN it
  * says that it can't run the guest: run.sh.
- * With HANG two vCPUs take no interrupts any more: alive.py. With SLOW one does
- * so for 3 s, in a machine that can be saved.
+ * With HANG two vCPUs take no interrupts any more, and with MISPLACED their
+ * numbers are where nothing may be. With SLOW one takes none for 3 s, in a
+ * machine that can be saved: alive.py.
  * With SAVE it is a machine to be saved, or goes on as one: save.py. With
  * REFUSE it does not go on.
- * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places.
+ * FINDS_KVM is 1 where it looks for KVM's leaves of CPUID in both places, and
+ * LOOKS where it tells before it runs whether it would go on, and NUMBERS where
+ * it is to hear how the CPUs are numbered, NAMES what their MIDR_EL1 reads.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -56,7 +59,9 @@ void *memcpy(void *to, const void *from, size_t n)
 #define MISTAKE  7
 #define FOREIGN  8
 #define HANG     9
+#define MISPLACED 10
 #define SLOW     11
+#define WIDEN    13
 #define STATE_LEN 5000
 
 struct frame { u64 rip, cs, flags, rsp, ss; };
@@ -78,6 +83,7 @@ static uint8_t *state;             /* STATE_LEN bytes */
 static volatile u64 parks;         /* that are over */
 static volatile u32 keeps;         /* the interrupts stay untaken */
 static u64 *test_table, test_pages, faults;
+static volatile u64 *alive;        /* MONITOR_ALIVE_STEP apart */
 static volatile u32 hangs, slow;
 
 static inline u64 now(void)
@@ -202,8 +208,16 @@ static void talk(void)
 
 /* ---- faults and interrupts ---- */
 
+/* Each handler does so once, and nobody else writes this vCPU's number. */
+static void count(void)
+{
+    if (alive) {
+        alive[self() * (MONITOR_ALIVE_STEP / 8)]++;
+    }
+}
 static void eoi(void)
 {
+    count();
     wrmsr(0x80b, 0);
 }
 
@@ -337,6 +351,7 @@ static __attribute__((interrupt)) void on_ping(struct frame *f)
 }
 static __attribute__((interrupt)) void on_other(struct frame *f)
 {
+    count();
 }
 
 /* Where it is now, which the linker and the compiler's constants don't know */
@@ -645,7 +660,7 @@ static void check_empty(u64 at, u64 size)
 /* The file has batch 1 at FAR, and the rest is as it is. */
 static void reads(void)
 {
-    u64 len = FILE_LEN, t, i, j, k, most = 0, at_once = 0;
+    u64 len = FILE_LEN, t, i, j, k, most = 0, at_once = 0, sum = 0;
     const struct { u64 to, at, len; } bad[] = {
         { READ_TO, len, 4096 },
         { READ_TO, len - 4096, 4097 },
@@ -680,6 +695,7 @@ static void reads(void)
                   READS[n].done, 0);
         }
         t = now() - t;
+        sum += t;
         most = t > most ? t : most;
         for (j = 0; j < size; j += j < 8 || j + 9 > size ? 1 : size - j - 8) {
             u64 word = 1ULL << 32 | (at + j) / 8;
@@ -689,8 +705,9 @@ static void reads(void)
             }
         }
     }
-    say("% of 5000 reads were done by the first call, the longest took % ns",
-        at_once, ns(most), 0);
+    say("% of 5000 reads were done by the first call, one took % ns, the "
+        "longest %", at_once, ns(sum / 5000), ns(most));
+    sum = 0;
     /* All places at once, in two calls */
     for (k = 0; k < 20; k++) {
         for (i = 0; i < MONITOR_ITEMS; i++) {
@@ -701,6 +718,31 @@ static void reads(void)
         t = now();
         call_for(0, MONITOR_ITEMS / 2 + k);
         call_for(MONITOR_ITEMS / 2 + k, MONITOR_ITEMS / 2 - k);
+        /* What is still missing together, as the monitor asks */
+        for (u64 left = 1, end = now() + boot->tsc_hz * 20; left; ) {
+            u64 then = now() + boot->tsc_hz / 20000;
+
+            for (i = left = 0; i < MONITOR_ITEMS; i++) {
+                left += READS[i].done == 3;
+            }
+            if (!left) {
+                break;
+            }
+            if (now() > end) {
+                crash("% of many reads were not done", left, 0, 0);
+            }
+            again += left;
+            while (now() < then) {
+                asm volatile("pause");
+            }
+            for (i = 0; i < MONITOR_ITEMS; i++) {
+                if (READS[i].done == 3) {
+                    call_for(i, 1);
+                }
+            }
+        }
+        t = now() - t;
+        most = !k || t < most ? t : most;
         for (i = 0; i < MONITOR_ITEMS; i++) {
             u64 *p = (u64 *)(READ_TO + (i << 20)), word = i * 512;
             u64 last = (i % 16 + 1) * 512 - 1;
@@ -710,10 +752,11 @@ static void reads(void)
                 crash("read % of many brought # and #", i, p[0], p[last]);
             }
         }
-        t = now() - t;
+        sum += t;
     }
-    say("% reads together took % ns, and % calls so far came too early",
-        MONITOR_ITEMS, ns(t), again);
+    say("% reads together took % ns, and % at the quickest", MONITOR_ITEMS,
+        ns(sum / 20), ns(most));
+    say("% calls for reads so far came too early", again, 0, 0);
     say("the longest call for reads took % ns", ns(longest), 0, 0);
 }
 
@@ -1278,6 +1321,17 @@ static void to_be_saved(void)
     shared->state_len = STATE_LEN;
     shared->state_at = (u64)state;
     slow = boot->arm_x0 == SLOW;
+    if (boot->arm_x0 == WIDEN) {
+        say("wants 48 bits in way %", boot->wide, 0, 0);
+        call(MONITOR_CALL_WIDER);
+        if (boot->wide == MONITOR_WIDE) {
+            /* This one doesn't wait, and another vCPU may ask too. */
+            call(MONITOR_CALL_WIDER);
+        }
+        for (;;) {
+            asm volatile("pause");
+        }
+    }
     for (;;) {
         old = parks;
         say("save now", 0, 0, 0);
@@ -1288,10 +1342,10 @@ static void to_be_saved(void)
     }
 }
 
-static void was_saved(void)
+static void look_at_state(void)
 {
     const uint8_t *bytes = (uint8_t *)boot->state.at;
-    u64 *ram = (u64 *)map_ram(boot->ram.at + RAM_LOOK, 2 << 20), i;
+    u64 i;
 
     if (boot->state.len != 8192 || boot->state.at % 4096) {
         crash("a state of % bytes at #", boot->state.len, boot->state.at, 0);
@@ -1301,6 +1355,12 @@ static void was_saved(void)
             crash("byte % of the state is #", i, bytes[i], 0);
         }
     }
+}
+
+static void was_saved(void)
+{
+    u64 *ram = (u64 *)map_ram(boot->ram.at + RAM_LOOK, 2 << 20), i;
+
     for (i = 0; i < 512; i++) {
         if (ram[i * 512] != MARK + i) {
             crash("# at page % of the RAM", ram[i * 512], i, 0);
@@ -1314,11 +1374,13 @@ static void was_saved(void)
     }
 }
 
+/* It stays at one place, which alive.py finds in the log. */
+extern char hung[];
 static void __attribute__((noreturn, noinline)) hang(void)
 {
     asm volatile("cli");
-    say("vCPU % hangs", self(), 0, 0);
-    asm volatile("0: jmp 0b");
+    say("vCPU % hangs at #", self(), here(hung), 0);
+    asm volatile("hung: jmp hung");
     __builtin_unreachable();
 }
 
@@ -1376,6 +1438,11 @@ void start(MonitorBoot *b, u64 cpu)
             if (slow && cpu == 1) {
                 be_slow();
             }
+            /* It is outside now and then, for stuck.c to hold it there. */
+            while (hangs && cpu == 2) {
+                asm volatile("sti");
+                call(MONITOR_CALL_READY);
+            }
             if (cpu == 1 && arm_tables) {
                 look_at_counter();
             }
@@ -1405,6 +1472,8 @@ void start(MonitorBoot *b, u64 cpu)
 
     boot = b;
     shared = (MonitorShared *)b->shared.at;
+    /* A stop may ask for a park before was_saved() has looked at them. */
+    keeps = b->state.len != 0;
     if (b->magic != MONITOR_MAGIC || b->version != MONITOR_VERSION ||
         shared->log_end || ready) {
         call(MONITOR_CALL_CRASH);
@@ -1436,25 +1505,48 @@ void start(MonitorBoot *b, u64 cpu)
     }
     shared->registers_size = sizeof(*registers);
     __atomic_store_n(&shared->registers_at, (u64)registers, __ATOMIC_RELEASE);
+    /* The real one takes them from either of its two spans. */
+    alive = (u64 *)(boot->arm_x0 == MISPLACED ?
+                    b->cache.at + b->cache.len - 64 : b->cache.at);
+    __atomic_store_n(&shared->alive_at, (u64)alive, __ATOMIC_RELEASE);
     call(MONITOR_CALL_READY);
     say("start %, % vCPUs of the monitor's own", ++*starts, b->own_cpus, 0);
     say("mwait leaves the machine: %", b->mwait_leaves, 0, 0);
+    say("the CPUs are numbered in way %", b->cpu_numbers, 0, 0);
+    say("the CPUs' name is to be #", b->midr, 0, 0);
     if (boot->arm_x0 == LOOK) {
         wait_for_debugger();
+    }
+    if (boot->arm_x0 == WIDEN && boot->state.len ?
+        boot->wide != MONITOR_WIDE && boot->wide != MONITOR_WIDE_SECOND :
+        boot->wide != MONITOR_MAY_WIDEN) {
+        crash("this machine is wide in way %", boot->wide, 0, 0);
     }
     if (boot->state.len) {
         if (boot->arm_x0 == REFUSE) {
             say("not this one", 0, 0, 0);
             leave(MONITOR_CALL_NO_STATE);
         }
+        look_at_state();
+        if (boot->looks_only) {
+            if (boot->store_len || boot->own_cpus) {
+                crash("a file of %, % vCPUs", boot->store_len, boot->own_cpus,
+                      0);
+            }
+            leave(MONITOR_CALL_FITS);
+        }
         was_saved();
+        if (boot->wide == MONITOR_WIDE) {
+            to_be_saved();
+        }
         say("all tests passed, off", 0, 0, 0);
         leave(MONITOR_CALL_OFF);
     }
-    if (boot->arm_x0 == SAVE || boot->arm_x0 == SLOW) {
+    if (boot->arm_x0 == SAVE || boot->arm_x0 == SLOW ||
+        boot->arm_x0 == WIDEN) {
         to_be_saved();
     }
-    if (boot->arm_x0 == HANG) {
+    if (boot->arm_x0 == HANG || boot->arm_x0 == MISPLACED) {
         let_hang();
     }
     if (boot->arm_x0 == PCI) {
