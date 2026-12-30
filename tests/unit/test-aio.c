@@ -19,6 +19,9 @@
 #include "qemu/error-report.h"
 #include "qemu/coroutine-core.h"
 #include "qemu/main-loop.h"
+#ifdef _WIN32
+#include "qemu/win32-read.h"
+#endif
 
 static AioContext *ctx;
 
@@ -931,6 +934,134 @@ static void test_source_nested_wait(const void *by_timer)
     nested_wait_wake(&data);
 }
 
+#ifdef _WIN32
+#define READ_BLOCK_SIZE 4096
+#define READ_BLOCKS 256
+
+typedef struct ReadBlock {
+    HANDLE file;
+    unsigned int page;
+    uint8_t data[READ_BLOCK_SIZE];
+    unsigned int *completed;
+    bool used_ring;
+} ReadBlock;
+
+static void coroutine_fn read_one_block(void *opaque)
+{
+    ReadBlock *block = opaque;
+    uint32_t got = UINT32_MAX;
+
+    block->used_ring = win_read_try(block->file,
+                                    block->page * READ_BLOCK_SIZE,
+                                    block->data, sizeof(block->data), &got);
+    if (block->used_ring) {
+        if (block->page == READ_BLOCKS) {
+            g_assert_cmpuint(got, ==, 0);
+        } else {
+            g_assert_cmpuint(got, ==, sizeof(block->data));
+            for (size_t i = 0; i < sizeof(block->data); i++) {
+                g_assert_cmpuint(block->data[i], ==, (i ^ block->page) & 255);
+            }
+        }
+    } else {
+        g_assert_cmpuint(got, ==, UINT32_MAX);
+    }
+    (*block->completed)++;
+}
+
+static void run_block_reads(void *opaque)
+{
+    const bool glib = opaque != NULL;
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    const DWORD size = READ_BLOCK_SIZE * READ_BLOCKS;
+    g_autofree ReadBlock *blocks = g_new0(ReadBlock, READ_BLOCKS + 1);
+    unsigned int complete = 0, accepted = 0, pending = 0;
+    WCHAR path[MAX_PATH];
+    DWORD written = 0;
+    HANDLE file, writer;
+    uint8_t *bytes;
+
+    g_assert_true(GetTempFileNameW(L".", L"qio", 0, path) != 0);
+    writer = CreateFileW(path, GENERIC_WRITE, share, NULL, TRUNCATE_EXISTING,
+                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE,
+                         NULL);
+    if (writer == INVALID_HANDLE_VALUE) {
+        DeleteFileW(path);
+        g_test_skip("Unbuffered setup unavailable on this filesystem");
+        return;
+    }
+    bytes = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_assert_nonnull(bytes);
+    for (unsigned int i = 0; i < size; i++) {
+        bytes[i] = (i ^ (i / READ_BLOCK_SIZE)) & 255;
+    }
+    g_assert_true(WriteFile(writer, bytes, size, &written, NULL));
+    g_assert_cmpuint(written, ==, size);
+    g_assert_true(VirtualFree(bytes, 0, MEM_RELEASE));
+    file = CreateFileW(path, GENERIC_READ, share | FILE_SHARE_WRITE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_OVERLAPPED |
+                       FILE_FLAG_RANDOM_ACCESS, NULL);
+    g_assert_true(file != INVALID_HANDLE_VALUE);
+    g_assert_true(CloseHandle(writer));
+
+    for (unsigned int i = 0; i < READ_BLOCKS; i++) {
+        ReadBlock *b = &blocks[i];
+
+        b->completed = &complete;
+        b->file = file;
+        b->page = (i * 67) % READ_BLOCKS;
+        qemu_coroutine_enter(qemu_coroutine_create(read_one_block, b));
+        pending = MAX(pending, i + 1 - complete);
+    }
+    while (complete != READ_BLOCKS) {
+        if (glib) {
+            g_main_context_iteration(NULL, true);
+        } else {
+            aio_poll(ctx, true);
+        }
+    }
+    for (unsigned int i = 0; i < READ_BLOCKS; i++) {
+        accepted += blocks[i].used_ring;
+    }
+    g_test_message("Ring reads %u, max unfinished coroutines %u", accepted, pending);
+    if (accepted) {
+        ReadBlock *eof = &blocks[READ_BLOCKS];
+
+        /* Allow the slow-submit backoff to expire before checking EOF. */
+        g_usleep(15000);
+        eof->completed = &complete;
+        eof->file = file;
+        eof->page = READ_BLOCKS;
+        qemu_coroutine_enter(qemu_coroutine_create(read_one_block, eof));
+        while (complete != READ_BLOCKS + 1) {
+            aio_poll(ctx, true);
+        }
+        g_assert_true(eof->used_ring);
+    } else {
+        g_test_skip("I/O rings unavailable");
+    }
+    g_assert_true(CloseHandle(file));
+    win_read_cleanup(ctx);
+    g_assert_null(ctx->win_reads);
+}
+
+static void test_glib_block_reads(void)
+{
+    run_block_reads(ctx);
+    /* A CQE can be reaped before the shared event is dispatched. */
+    while (g_main_context_iteration(NULL, false)) {
+    }
+}
+
+static void test_nested_block_reads(void)
+{
+    aio_bh_schedule_oneshot(ctx, run_block_reads, NULL);
+    g_assert_true(g_main_context_iteration(NULL, false));
+    while (g_main_context_iteration(NULL, false)) {
+    }
+}
+#endif
+
 /* End of tests.  */
 
 int main(int argc, char **argv)
@@ -974,5 +1105,9 @@ int main(int argc, char **argv)
                          test_source_nested_wait);
     g_test_add_data_func("/aio-gsource/nested-wait/bh", NULL,
                          test_source_nested_wait);
+#ifdef _WIN32
+    g_test_add_func("/aio/win32/read-nested", test_nested_block_reads);
+    g_test_add_func("/aio-gsource/win32/read", test_glib_block_reads);
+#endif
     return g_test_run();
 }

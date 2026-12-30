@@ -290,6 +290,11 @@ struct AioContext {
      */
     struct ThreadPoolAio *thread_pool;
 
+#ifdef _WIN32
+    /* Local file completions share the notifier and run on this context. */
+    struct WinReadRing *win_reads;
+#endif
+
 #ifdef CONFIG_LINUX_AIO
     struct LinuxAioState *linux_aio;
 #endif

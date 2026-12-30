@@ -24,6 +24,7 @@
 #include "qapi/error.h"
 #include "qemu/rcu_queue.h"
 #include "qemu/error-report.h"
+#include "qemu/win32-read.h"
 
 struct AioHandler {
     EventNotifier *e;
@@ -220,7 +221,12 @@ bool aio_prepare(AioContext *ctx)
     }
 
     qemu_lockcnt_dec(&ctx->list_lock);
-    return have_select_revents;
+    /*
+     * Winsock can reset the shared event just before a handler enters a
+     * nested event loop. Check the CQ before both GLib and aio_poll can
+     * block, deferring every callback until dispatch.
+     */
+    return win_read_dispatch(ctx, true) || have_select_revents;
 }
 
 bool aio_pending(AioContext *ctx)
@@ -309,7 +315,12 @@ static bool aio_dispatch_handlers(AioContext *ctx, HANDLE event)
         }
     }
 
-    return progress;
+    /*
+     * The context event is shared with Winsock and bottom halves. Drain
+     * after every possible reset of that event, even if another handler
+     * consumed the wake. A later completion signals the empty queue again.
+     */
+    return win_read_dispatch(ctx, false) || progress;
 }
 
 void aio_dispatch(AioContext *ctx)
@@ -427,6 +438,7 @@ bool aio_context_setup(AioContext *ctx, Error **errp)
 
 void aio_context_destroy(AioContext *ctx)
 {
+    win_read_cleanup(ctx);
 }
 
 void aio_context_set_poll_params(AioContext *ctx, int64_t max_ns,
