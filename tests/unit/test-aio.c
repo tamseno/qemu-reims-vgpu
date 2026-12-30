@@ -1060,6 +1060,89 @@ static void test_nested_block_reads(void)
     while (g_main_context_iteration(NULL, false)) {
     }
 }
+
+typedef struct FollowUp {
+    unsigned int count;
+    unsigned int posted;
+    bool nested;
+    QEMUBH *again;
+} FollowUp;
+
+static void follow_up_once(void *opaque)
+{
+    FollowUp *data = opaque;
+
+    data->count++;
+    if (data->nested && data->count == 1) {
+        /* The rest of the captured list has to be reachable here. */
+        g_assert_true(aio_poll(ctx, false));
+        g_assert_cmpuint(data->count, ==, data->posted);
+    }
+}
+
+static void post_follow_ups(void *opaque)
+{
+    FollowUp *data = opaque;
+
+    if (data->again) {
+        qemu_bh_schedule(data->again);
+    }
+    for (unsigned int i = 0; i < data->posted; i++) {
+        aio_bh_schedule_oneshot(ctx, follow_up_once, data);
+    }
+}
+
+static void test_win32_follow_ups(void)
+{
+    FollowUp data = { .posted = 20 };
+    BHTestData regular = { 0 };
+
+    regular.bh = data.again = aio_bh_new(ctx, bh_test_cb, &regular);
+    aio_bh_schedule_oneshot(ctx, post_follow_ups, &data);
+    g_assert_true(g_main_context_iteration(NULL, false));
+    g_assert_cmpuint(data.count, ==, 8);
+    g_assert_cmpint(regular.n, ==, 0);
+    g_assert_true(g_main_context_iteration(NULL, false));
+    g_assert_cmpuint(data.count, ==, data.posted);
+    g_assert_cmpint(regular.n, ==, 1);
+    qemu_bh_delete(regular.bh);
+    aio_poll(ctx, false);
+}
+
+static void test_win32_nested_follow_ups(void)
+{
+    FollowUp data = { .posted = 4, .nested = true };
+
+    aio_bh_schedule_oneshot(ctx, post_follow_ups, &data);
+    g_assert_true(g_main_context_iteration(NULL, false));
+    g_assert_cmpuint(data.count, ==, data.posted);
+}
+
+/* A one-shot cannot jump over an already queued reusable bottom half. */
+static void post_after_once(void *opaque)
+{
+    FollowUp *data = opaque;
+
+    aio_bh_schedule_oneshot(ctx, follow_up_once, data);
+    qemu_bh_schedule(data->again);
+}
+
+static void test_win32_follow_up_order(void)
+{
+    BHTestData regular = { 0 };
+    FollowUp data = { 0 };
+
+    regular.bh = data.again = aio_bh_new(ctx, bh_test_cb, &regular);
+    aio_bh_schedule_oneshot(ctx, post_after_once, &data);
+    g_assert_true(g_main_context_iteration(NULL, false));
+    g_assert_cmpuint(data.count, ==, 0);
+    g_assert_cmpint(regular.n, ==, 0);
+    g_assert_true(g_main_context_iteration(NULL, false));
+    g_assert_cmpuint(data.count, ==, 1);
+    g_assert_cmpint(regular.n, ==, 1);
+    qemu_bh_delete(regular.bh);
+    aio_poll(ctx, false);
+}
 #endif
 
 /* End of tests.  */
@@ -1108,6 +1191,12 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     g_test_add_func("/aio/win32/read-nested", test_nested_block_reads);
     g_test_add_func("/aio-gsource/win32/read", test_glib_block_reads);
+    g_test_add_func("/aio-gsource/win32/oneshot-limit",
+                    test_win32_follow_ups);
+    g_test_add_func("/aio-gsource/win32/oneshot-nested",
+                    test_win32_nested_follow_ups);
+    g_test_add_func("/aio-gsource/win32/oneshot-order",
+                    test_win32_follow_up_order);
 #endif
     return g_test_run();
 }

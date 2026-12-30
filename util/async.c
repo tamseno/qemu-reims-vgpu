@@ -177,15 +177,11 @@ void aio_bh_call(QEMUBH *bh)
     }
 }
 
-/* Multiple occurrences of aio_bh_poll cannot be called concurrently. */
-int aio_bh_poll(AioContext *ctx)
+static int aio_bh_dispatch_slice(AioContext *ctx, BHList ready)
 {
-    BHListSlice slice;
+    BHListSlice slice = { .bh_list = ready };
     BHListSlice *s;
     int ret = 0;
-
-    /* Synchronizes with QSLIST_INSERT_HEAD_ATOMIC in aio_bh_enqueue().  */
-    QSLIST_MOVE_ATOMIC(&slice.bh_list, &ctx->bh_list);
 
     /*
      * GCC13 [-Werror=dangling-pointer=] complains that the local variable
@@ -225,6 +221,16 @@ int aio_bh_poll(AioContext *ctx)
     }
 
     return ret;
+}
+
+/* Multiple occurrences of aio_bh_poll cannot be called concurrently. */
+int aio_bh_poll(AioContext *ctx)
+{
+    BHList ready;
+
+    /* Synchronizes with QSLIST_INSERT_HEAD_ATOMIC in aio_bh_enqueue(). */
+    QSLIST_MOVE_ATOMIC(&ready, &ctx->bh_list);
+    return aio_bh_dispatch_slice(ctx, ready);
 }
 
 void qemu_bh_schedule_idle(QEMUBH *bh)
@@ -354,6 +360,46 @@ aio_ctx_check(GSource *source)
     return aio_pending(ctx) || (timerlistgroup_deadline_ns(&ctx->tlg) == 0);
 }
 
+#ifdef _WIN32
+/*
+ * Cached reads can finish in the bottom half that submits them. They
+ * post one-shot completions so callers get their handles first. After
+ * dispatching ready sources and timers, take one bounded prefix of
+ * those callbacks without polling Winsock and the handle set again.
+ *
+ * The dispatching thread is the only consumer. A one-shot has no
+ * external handle to cancel, reschedule or delete. A producer can only
+ * prepend. On a race leave the list alone. Preserve order, stop before
+ * any reusable BH, and expose the rest of this slice to nested polls.
+ */
+static void aio_dispatch_oneshots(AioContext *ctx)
+{
+    QEMUBH *first = QSLIST_FIRST_RCU(&ctx->bh_list);
+    QEMUBH *next = first, *last = NULL;
+    BHList ready;
+
+    if (!first || !QSIMPLEQ_EMPTY(&ctx->bh_slice_list) || icount_enabled()) {
+        return;
+    }
+
+    for (int i = 0; next && i < 8; i++) {
+        if (qatomic_load_acquire(&next->flags) !=
+            (BH_PENDING | BH_SCHEDULED | BH_ONESHOT)) {
+            break;
+        }
+        last = next;
+        next = QSLIST_NEXT_RCU(last, next);
+    }
+    if (!last || qatomic_cmpxchg(&QSLIST_FIRST(&ctx->bh_list), first,
+                                  next) != first) {
+        return;
+    }
+    QSLIST_FIRST(&ready) = first;
+    QSLIST_NEXT(last, next) = NULL;
+    aio_bh_dispatch_slice(ctx, ready);
+}
+#endif
+
 static gboolean
 aio_ctx_dispatch(GSource     *source,
                  GSourceFunc  callback,
@@ -363,6 +409,9 @@ aio_ctx_dispatch(GSource     *source,
 
     assert(callback == NULL);
     aio_dispatch(ctx);
+#ifdef _WIN32
+    aio_dispatch_oneshots(ctx);
+#endif
     return true;
 }
 
