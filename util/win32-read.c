@@ -56,6 +56,8 @@ typedef struct WinReadRing {
     bool stopped;
     int64_t retry_ns;
     int64_t write_retry_ns;
+    int64_t write_start_ns;
+    unsigned int writes;
 } WinReadRing;
 
 /* The CQ has room for every submitted request, even if none is reaped. */
@@ -181,6 +183,9 @@ static Coroutine *win_read_pop(AioContext *ctx, WinRead *self)
 
 bool win_read_dispatch(AioContext *ctx, bool defer)
 {
+    if (ctx->win_reads) {
+        ctx->win_reads->writes = 0;
+    }
     if (ctx->win_reads && ctx->win_reads->pending) {
         Coroutine *co = win_read_pop(ctx, NULL);
 
@@ -239,6 +244,18 @@ static bool coroutine_fn ring_try(HANDLE handle, uint64_t offset, void *data,
         if (!r->write) {
             return false;
         }
+        /*
+         * Cached writes often finish at SubmitIoRing. Give the event loop
+         * only the head of a burst and leave the rest parallel on workers.
+         */
+        if (!r->writes || now - r->write_start_ns > 100 * SCALE_US) {
+            r->write_start_ns = now;
+            r->writes = 0;
+        }
+        if (r->writes == 4) {
+            return false;
+        }
+        r->writes++;
         hr = r->write(r->ring, file, buffer, bytes, offset, 0, (uintptr_t)&req,
                       IOSQE_FLAGS_NONE);
 #else
