@@ -938,6 +938,125 @@ static void test_source_nested_wait(const void *by_timer)
 #define READ_BLOCK_SIZE 4096
 #define READ_BLOCKS 256
 
+typedef struct WritePage {
+    HANDLE file;
+    uint8_t bytes[READ_BLOCK_SIZE];
+    uint32_t page;
+    DWORD error;
+    bool accepted;
+    bool finished;
+} WritePage;
+
+static void coroutine_fn write_one_page(void *opaque)
+{
+    WritePage *p = opaque;
+
+    p->error = UINT32_MAX;
+    p->accepted = win_write_try(p->file, p->page * READ_BLOCK_SIZE,
+                                p->bytes, sizeof(p->bytes), &p->error);
+    g_assert_false(p->finished);
+    p->finished = true;
+}
+
+static void write_page_and_wait(WritePage *page)
+{
+    page->finished = false;
+    qemu_coroutine_enter(qemu_coroutine_create(write_one_page, page));
+    while (!page->finished) {
+        aio_poll(ctx, true);
+    }
+    if (!page->accepted) {
+        g_assert_cmpuint(page->error, ==, UINT32_MAX);
+    }
+}
+
+static void run_cached_writes(void)
+{
+    enum { PAGES = 32 };
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    g_autofree WritePage *pages = g_new0(WritePage, PAGES);
+    uint8_t page[READ_BLOCK_SIZE] = { 0 };
+    HANDLE control, writer, reader;
+    WCHAR path[MAX_PATH];
+    DWORD count;
+    bool supported;
+
+    g_assert_true(GetTempFileNameW(L".", L"qwr", 0, path) != 0);
+    control = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, share, NULL,
+                          TRUNCATE_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    g_assert_true(control != INVALID_HANDLE_VALUE);
+    for (size_t i = 0; i < PAGES; i++) {
+        g_assert_true(WriteFile(control, page, sizeof(page), &count, NULL));
+        g_assert_cmpuint(count, ==, sizeof(page));
+    }
+    writer = CreateFileW(path, GENERIC_WRITE | GENERIC_READ, share, NULL,
+                         OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    g_assert_true(writer != INVALID_HANDLE_VALUE);
+    for (size_t i = 0; i < PAGES; i++) {
+        pages[i].page = (i * 13) % PAGES;
+        pages[i].file = writer;
+        memset(pages[i].bytes, pages[i].page + 17, sizeof(page));
+    }
+    write_page_and_wait(&pages[0]);
+    supported = pages[0].accepted;
+    if (supported) {
+        for (size_t i = 1; i < PAGES; i++) {
+            qemu_coroutine_enter(qemu_coroutine_create(write_one_page,
+                                                      &pages[i]));
+        }
+        for (size_t i = 0; i < PAGES; i++) {
+            while (!pages[i].finished) {
+                aio_poll(ctx, true);
+            }
+            if (!pages[i].accepted) {
+                /* A slow submission can temporarily send a page to workers. */
+                g_usleep(15000);
+                write_page_and_wait(&pages[i]);
+            }
+            g_assert_true(pages[i].accepted);
+            g_assert_cmpuint(pages[i].error, ==, ERROR_SUCCESS);
+        }
+        g_assert_true(FlushFileBuffers(writer));
+    }
+    g_assert_true(CloseHandle(writer));
+    if (!supported) {
+        g_assert_true(CloseHandle(control));
+        g_test_skip("Cached ring writes unavailable");
+        return;
+    }
+
+    /* A rejected write must not come back as a short or successful one. */
+    reader = CreateFileW(path, GENERIC_READ, share, NULL, OPEN_EXISTING,
+                         FILE_FLAG_OVERLAPPED, NULL);
+    g_assert_true(reader != INVALID_HANDLE_VALUE);
+    g_usleep(15000);
+    pages[0].file = reader;
+    memset(pages[0].bytes, 0xee, sizeof(page));
+    write_page_and_wait(&pages[0]);
+    g_assert_true(pages[0].accepted);
+    g_assert_cmpuint(pages[0].error, !=, ERROR_SUCCESS);
+    g_assert_true(CloseHandle(reader));
+
+    g_assert_cmpuint(SetFilePointer(control, 0, NULL, FILE_BEGIN), ==, 0);
+    for (size_t i = 0; i < PAGES; i++) {
+        g_assert_true(ReadFile(control, page, sizeof(page), &count, NULL));
+        g_assert_cmpuint(count, ==, sizeof(page));
+        for (size_t j = 0; j < sizeof(page); j++) {
+            g_assert_cmpuint(page[j], ==, i + 17);
+        }
+    }
+    g_assert_true(CloseHandle(control));
+}
+
+static void test_cached_writes(void)
+{
+    run_cached_writes();
+    /* Inline reaping can leave the shared completion event set. */
+    while (g_main_context_iteration(NULL, false)) {
+    }
+}
+
+
 typedef struct ReadBlock {
     HANDLE file;
     unsigned int page;
@@ -1190,6 +1309,7 @@ int main(int argc, char **argv)
                          test_source_nested_wait);
 #ifdef _WIN32
     g_test_add_func("/aio/win32/read-nested", test_nested_block_reads);
+    g_test_add_func("/aio/win32/write-cached", test_cached_writes);
     g_test_add_func("/aio-gsource/win32/read", test_glib_block_reads);
     g_test_add_func("/aio-gsource/win32/oneshot-limit",
                     test_win32_follow_ups);

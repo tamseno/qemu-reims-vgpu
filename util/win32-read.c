@@ -1,5 +1,5 @@
 /*
- * Buffered local reads on a Windows I/O ring.
+ * Buffered local I/O on a Windows I/O ring.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -14,8 +14,25 @@
 #if defined(NTDDI_WIN10_CO) && __has_include(<ioringapi.h>)
 #pragma push_macro("NTDDI_VERSION")
 #undef NTDDI_VERSION
+#if defined(NTDDI_WIN10_NI)
+/*
+ * Windows headers have already been included at the target's minimum
+ * version. Ask just ioringapi.h for the newer declarations. The two
+ * Windows 11 flag types in winbase.h have the ABI of a 32-bit integer.
+ */
+#define NTDDI_VERSION NTDDI_WIN10_NI
+#pragma push_macro("FILE_WRITE_FLAGS")
+#pragma push_macro("FILE_FLUSH_MODE")
+#define FILE_WRITE_FLAGS UINT32
+#define FILE_FLUSH_MODE UINT32
+#include <ioringapi.h>
+#pragma pop_macro("FILE_FLUSH_MODE")
+#pragma pop_macro("FILE_WRITE_FLAGS")
+#define HAVE_WRITE_RING 1
+#else
 #define NTDDI_VERSION NTDDI_WIN10_CO
 #include <ioringapi.h>
+#endif
 #pragma pop_macro("NTDDI_VERSION")
 
 /* No registered buffers. A coroutine owns its request until the CQE. */
@@ -29,15 +46,19 @@ typedef struct WinRead {
 typedef struct WinReadRing {
     HIORING ring;
     __typeof__(&BuildIoRingReadFile) read;
+#ifdef HAVE_WRITE_RING
+    __typeof__(&BuildIoRingWriteFile) write;
+#endif
     __typeof__(&SubmitIoRing) submit;
     __typeof__(&PopIoRingCompletion) pop;
     __typeof__(&CloseIoRing) close;
     unsigned int pending;
     bool stopped;
     int64_t retry_ns;
+    int64_t write_retry_ns;
 } WinReadRing;
 
-/* The CQ has room for every submitted read, even if none is reaped. */
+/* The CQ has room for every submitted request, even if none is reaped. */
 #define MAX_IN_FLIGHT 128
 
 static bool win_read_open(AioContext *ctx, WinReadRing *r)
@@ -72,7 +93,33 @@ static bool win_read_open(AioContext *ctx, WinReadRing *r)
 
     if (FAILED(query(&caps)) || caps.MaxVersion < IORING_VERSION_2 ||
         !(caps.FeatureFlags & IORING_FEATURE_SET_COMPLETION_EVENT) ||
-        (caps.FeatureFlags & IORING_FEATURE_UM_EMULATION) ||
+        (caps.FeatureFlags & IORING_FEATURE_UM_EMULATION)) {
+        return false;
+    }
+
+#ifdef HAVE_WRITE_RING
+    if (caps.MaxVersion >= IORING_VERSION_3) {
+        r->write = (__typeof__(r->write))GetProcAddress(lib,
+                                                       "BuildIoRingWriteFile");
+        if (r->write) {
+            HIORING ring;
+
+            if (SUCCEEDED(create(IORING_VERSION_3, flags, MAX_IN_FLIGHT,
+                                 2 * MAX_IN_FLIGHT, &ring))) {
+                if (supported(ring, IORING_OP_WRITE) &&
+                    supported(ring, IORING_OP_READ)) {
+                    r->ring = ring;
+                } else {
+                    r->close(ring);
+                }
+            }
+            if (!r->ring) {
+                r->write = NULL;
+            }
+        }
+    }
+#endif
+    if (!r->ring &&
         FAILED(create(IORING_VERSION_2, flags, MAX_IN_FLIGHT,
                       2 * MAX_IN_FLIGHT, &r->ring))) {
         return false;
@@ -149,17 +196,22 @@ bool win_read_dispatch(AioContext *ctx, bool defer)
     return false;
 }
 
-bool coroutine_fn win_read_try(HANDLE handle, uint64_t offset, void *dst,
-                               uint32_t bytes, uint32_t *got)
+/* A read returns the byte count in got, a write its status in error. */
+static bool coroutine_fn ring_try(HANDLE handle, uint64_t offset, void *data,
+                                  uint32_t bytes, uint32_t *got, DWORD *error)
 {
     AioContext *ctx = qemu_get_current_aio_context();
     WinRead req = { .co = qemu_coroutine_self() };
     IORING_HANDLE_REF file = IoRingHandleRefFromHandle(handle);
-    IORING_BUFFER_REF buffer = IoRingBufferRefFromPointer(dst);
+    IORING_BUFFER_REF buffer = IoRingBufferRefFromPointer(data);
+    HRESULT hr;
+    UINT32 submitted = 0;
+    int64_t *retry_ns;
     WinReadRing *r;
     Coroutine *wake;
     int64_t now, end;
 
+    assert(!!got != !!error);
     if (!ctx) {
         return false;
     }
@@ -171,8 +223,9 @@ bool coroutine_fn win_read_try(HANDLE handle, uint64_t offset, void *dst,
     if (r->stopped || r->pending == MAX_IN_FLIGHT) {
         return false;
     }
+    retry_ns = error ? &r->write_retry_ns : &r->retry_ns;
     now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    if (now < r->retry_ns) {
+    if (now < *retry_ns) {
         return false;
     }
 
@@ -181,9 +234,30 @@ bool coroutine_fn win_read_try(HANDLE handle, uint64_t offset, void *dst,
      * leaves it queued. Retire the ring, reaping older requests normally,
      * and never submit the abandoned entry with its stale pointers.
      */
-    if (FAILED(r->read(r->ring, file, buffer, bytes, offset, (UINT_PTR)&req,
-                       IOSQE_FLAGS_NONE)) ||
-        FAILED(r->submit(r->ring, 0, 0, NULL))) {
+    if (error) {
+#ifdef HAVE_WRITE_RING
+        if (!r->write) {
+            return false;
+        }
+        hr = r->write(r->ring, file, buffer, bytes, offset, 0, (uintptr_t)&req,
+                      IOSQE_FLAGS_NONE);
+#else
+        return false;
+#endif
+    } else {
+        hr = r->read(r->ring, file, buffer, bytes, offset, (uintptr_t)&req,
+                     IOSQE_FLAGS_NONE);
+    }
+    if (FAILED(hr)) {
+        /* An unsupported build must not retire the ring for reads. */
+        if (error) {
+            *retry_ns = now + 10 * SCALE_MS;
+        } else {
+            r->stopped = true;
+        }
+        return false;
+    }
+    if (FAILED(r->submit(r->ring, 0, 0, &submitted)) && !submitted) {
         r->stopped = true;
         return false;
     }
@@ -191,7 +265,7 @@ bool coroutine_fn win_read_try(HANDLE handle, uint64_t offset, void *dst,
     end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     if (end - now > 150 * SCALE_US) {
         /* Leave the loop to service other devices after a slow submission. */
-        r->retry_ns = end + 10 * SCALE_MS;
+        *retry_ns = end + 10 * SCALE_MS;
     }
     wake = win_read_pop(ctx, &req);
     if (wake) {
@@ -201,20 +275,49 @@ bool coroutine_fn win_read_try(HANDLE handle, uint64_t offset, void *dst,
         qemu_coroutine_yield();
         assert(req.done);
     }
+    if (error) {
+        if (SUCCEEDED(req.status) && req.bytes == bytes) {
+            *error = ERROR_SUCCESS;
+        } else {
+            *retry_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 10 * SCALE_MS;
+            *error = !req.bytes && FAILED(req.status) &&
+                     HRESULT_FACILITY(req.status) == FACILITY_WIN32 &&
+                     HRESULT_CODE(req.status) != 0
+                     ? HRESULT_CODE(req.status) : ERROR_WRITE_FAULT;
+        }
+        return true;
+    }
     if (req.status == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)) {
         *got = 0;
         return true;
     }
     if (FAILED(req.status) || req.bytes > bytes) {
-        /* Only cached reads are eligible. Have the normal worker handle
-         * resource pressure, filesystem-specific errors and retries. */
+        /* A worker can retry a failed read after resource pressure. */
         r->retry_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 10 * SCALE_MS;
         return false;
     }
     *got = req.bytes;
     return true;
 }
+
+bool coroutine_fn win_read_try(HANDLE handle, uint64_t offset, void *dst,
+                               uint32_t bytes, uint32_t *got)
+{
+    return ring_try(handle, offset, dst, bytes, got, NULL);
+}
+
+bool coroutine_fn win_write_try(HANDLE handle, uint64_t offset, void *src,
+                                uint32_t bytes, DWORD *error)
+{
+    return ring_try(handle, offset, src, bytes, NULL, error);
+}
 #else
+bool coroutine_fn win_write_try(HANDLE handle, uint64_t offset, void *src,
+                                uint32_t bytes, DWORD *error)
+{
+    return false;
+}
+
 void win_read_cleanup(AioContext *ctx)
 {
 }

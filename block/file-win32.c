@@ -68,7 +68,9 @@ typedef struct BDRVRawState {
     uint32_t probed_mem_align;
     WriteOut write_out;
     bool automatic_aio;
-    bool cached_reads;
+    bool cached_io;
+    /* Small overwrites alone, within the file's size at open or truncate. */
+    uint64_t write_limit;
 } BDRVRawState;
 
 static int coroutine_fn raw_co_flush_file(BlockDriverState *bs);
@@ -375,7 +377,7 @@ static int aio_worker(void *arg)
  * Remote providers, recall and filter drivers can block even overlapped I/O.
  * Explicit aio=threads, device I/O and unbuffered transfers stay on workers.
  */
-static bool win32_local_reads(HANDLE file, int flags)
+static bool win32_local_io(HANDLE file, int flags, uint64_t *limit)
 {
     BY_HANDLE_FILE_INFORMATION info;
     WCHAR path[MAX_PATH], root[] = L"C:\\";
@@ -398,42 +400,63 @@ static bool win32_local_reads(HANDLE file, int flags)
         return false;
     }
     root[0] = path[4];
+    *limit = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
     return GetDriveTypeW(root) == DRIVE_FIXED;
 }
 
-static bool coroutine_fn win32_read_cached(RawWin32AIOData *acb)
+/*
+ * One request owns its buffer until the completion. Preserve the worker's
+ * zero-fill at EOF and its error on short writes. A resource refusal that
+ * never wrote a byte still gets the worker's bounded retry.
+ */
+static bool coroutine_fn win32_cached_io(RawWin32AIOData *acb, int *result)
 {
     QEMUIOVector *qiov = acb->qiov;
     g_autofree void *bounce = NULL;
     uint32_t bytes = acb->aio_nbytes, got;
-    void *dst;
+    void *data;
 
     if (qiov->niov <= 0) {
         return false;
     }
     if (qiov->niov == 1) {
-        dst = qiov->iov[0].iov_base;
+        data = qiov->iov[0].iov_base;
     } else {
-        dst = bounce = g_try_malloc(bytes);
-        if (!dst) {
+        data = bounce = g_try_malloc(bytes);
+        if (!data) {
             return false;
         }
     }
-    if (!win_read_try(acb->hfile, acb->aio_offset, dst, bytes, &got)) {
+    if (acb->aio_type == QEMU_AIO_WRITE) {
+        DWORD error;
+
+        if (bounce && qemu_iovec_to_buf(qiov, 0, bounce, bytes) != bytes) {
+            return false;
+        }
+        if (!win_write_try(acb->hfile, acb->aio_offset, data, bytes, &error) ||
+            win32_refused_for_now(error)) {
+            return false;
+        }
+        *result = error == ERROR_SUCCESS ? 0 : win32_error_to_errno(error);
+        return true;
+    }
+    if (!win_read_try(acb->hfile, acb->aio_offset, data, bytes, &got)) {
         return false;
     }
     if (got < bytes) {
-        memset((uint8_t *)dst + got, 0, bytes - got);
+        memset((uint8_t *)data + got, 0, bytes - got);
     }
     if (bounce) {
         qemu_iovec_from_buf(qiov, 0, bounce, bytes);
     }
+    *result = 0;
     return true;
 }
 
 static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
         int64_t offset, QEMUIOVector *qiov, int64_t bytes, int type)
 {
+    BDRVRawState *s = bs->opaque;
     RawWin32AIOData acb = {
         .hfile = hfile,
         .aio_type = type,
@@ -466,11 +489,16 @@ static int coroutine_fn paio_co_submit(BlockDriverState *bs, HANDLE hfile,
     }
 
     trace_file_paio_submit(&acb, NULL, offset, (int)acb.aio_nbytes, type);
-    if (type == QEMU_AIO_READ && bytes > 0 && bytes <= 128 * KiB &&
-        !(bs->open_flags & BDRV_O_NOCACHE) &&
-        ((BDRVRawState *)bs->opaque)->cached_reads &&
-        win32_read_cached(&acb)) {
-        return 0;
+    if (bytes > 0 && s->cached_io && !(bs->open_flags & BDRV_O_NOCACHE)) {
+        /* Keep larger writes parallel on workers. Never extend here. */
+        bool read = type == QEMU_AIO_READ && bytes <= 128 * KiB;
+        bool overwrite = type == QEMU_AIO_WRITE && bytes <= 4 * KiB &&
+                         offset >= 0 && (uint64_t)offset + bytes <=
+                         qatomic_read(&s->write_limit);
+
+        if ((read || overwrite) && win32_cached_io(&acb, &ret)) {
+            return ret;
+        }
     }
     ret = thread_pool_submit_co(aio_worker, &acb);
     qemu_vfree(acb.bounce_buf);
@@ -925,7 +953,8 @@ static int raw_open(BlockDriverState *bs, QDict *options, int flags,
     }
 
     s->automatic_aio = !qemu_opt_get(opts, "aio");
-    s->cached_reads = s->automatic_aio && win32_local_reads(s->hfile, flags);
+    s->cached_io = s->automatic_aio &&
+                   win32_local_io(s->hfile, flags, &s->write_limit);
 
     /* When extending regular files, we get zeros from the OS */
     bs->supported_truncate_flags = BDRV_REQ_ZERO_WRITE;
@@ -1020,6 +1049,7 @@ static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
         error_setg_win32(errp, err, "Could not set end of file");
         return win32_error_to_errno(err);
     }
+    qatomic_set(&s->write_limit, offset);
     return 0;
 }
 
@@ -1208,8 +1238,8 @@ static void raw_reopen_commit(BDRVReopenState *state)
 
     CloseHandle(s->hfile);
     s->hfile = rs->hfile;
-    s->cached_reads = s->automatic_aio &&
-                      win32_local_reads(s->hfile, state->flags);
+    s->cached_io = s->automatic_aio &&
+                   win32_local_io(s->hfile, state->flags, &s->write_limit);
     s->needs_alignment = rs->needs_alignment;
     s->probed_req_align = rs->probed_req_align;
     s->probed_mem_align = rs->probed_mem_align;
