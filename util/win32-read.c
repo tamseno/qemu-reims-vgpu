@@ -274,13 +274,14 @@ static bool coroutine_fn ring_try(HANDLE handle, uint64_t offset, void *data,
         }
         return false;
     }
-    if (FAILED(r->submit(r->ring, 0, 0, &submitted)) && !submitted) {
+    hr = r->submit(r->ring, 0, 0, &submitted);
+    if (FAILED(hr) || !submitted) {
         r->stopped = true;
         return false;
     }
     r->pending++;
     end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    if (end - now > 150 * SCALE_US) {
+    if (end - now > 50 * SCALE_US) {
         /* Leave the loop to service other devices after a slow submission. */
         *retry_ns = end + 10 * SCALE_MS;
     }

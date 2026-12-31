@@ -1035,6 +1035,8 @@ static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
 {
     BDRVRawState *s = bs->opaque;
     FILE_END_OF_FILE_INFO info = { .EndOfFile.QuadPart = offset };
+    uint64_t old_limit;
+    bool shrinking;
 
     if (prealloc != PREALLOC_MODE_OFF) {
         error_setg(errp, "Unsupported preallocation mode '%s'",
@@ -1042,14 +1044,26 @@ static int coroutine_fn raw_co_truncate(BlockDriverState *bs, int64_t offset,
         return -ENOTSUP;
     }
 
+    old_limit = qatomic_read(&s->write_limit);
+    shrinking = offset >= 0 && (uint64_t)offset < old_limit;
+
+    if (shrinking) {
+        /* Narrow before truncate so cached overwrites cannot pass EOF. */
+        qatomic_set(&s->write_limit, (uint64_t)offset);
+    }
     if (!SetFileInformationByHandle(s->hfile, FileEndOfFileInfo,
                                     &info, sizeof(info))) {
         DWORD err = GetLastError();
 
+        if (shrinking) {
+            qatomic_set(&s->write_limit, old_limit);
+        }
         error_setg_win32(errp, err, "Could not set end of file");
         return win32_error_to_errno(err);
     }
-    qatomic_set(&s->write_limit, offset);
+    if (!shrinking) {
+        qatomic_set(&s->write_limit, (uint64_t)offset);
+    }
     return 0;
 }
 
