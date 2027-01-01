@@ -240,7 +240,7 @@ python3 "$here/alive.py" "$dir/stuck.so" "$dir/monitor.bin" "$qemu" \
 
 # The guest's counter stands still while the host sleeps.
 ${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/slept.c" -o "$dir/slept.so" -ldl
-python3 "$here/sleep.py" "$dir/slept.so" "$dir/slept" "$qemu" -M "$machine" \
+python3 "$here/sleep.py" "$dir/slept.so" "$qemu" -M "$machine" \
     -accel rootstock,monitor="$dir/monitor.bin",x-x0=1,x-counter-stands=on \
     -m 4G -smp 4 -bios "$dir/firmware.bin" -display none -serial none "$@"
 
@@ -270,6 +270,7 @@ unset LD_PRELOAD
 mv "$dir/store" "$dir/read"
 wait $!
 grep -q "all tests passed" "$dir/log"
+grep "asks for a read of the translation file" "$dir/log"
 grep "reads of the translation file\|came too early\|longest call" "$dir/log"
 # What was read before and is missing again gets less than a whole block.
 if ! grep -q "5000 of 5000 reads were done by the first" "$dir/log"; then
@@ -281,7 +282,7 @@ fi
 # waiting does wait where a page isn't there. What was written can only be lost
 # once the disk has it.
 ${CC:-cc} -O2 -Wall -Wextra -shared -fPIC "$here/late.c" -o "$dir/late.so" -ldl
-for LATE in there any ahead; do
+for LATE in there blind any ahead; do
     export LATE
     rm -f "$dir/store"
     python3 - "$dir/store" <<'EOF' &

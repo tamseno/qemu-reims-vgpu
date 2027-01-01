@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The guest's counter while the host sleeps, without a host that does.
 
-  sleep.py SLEPT.SO FILE QEMU'S COMMAND, with x-x0=1
+  sleep.py SLEPT.SO QEMU'S COMMAND, with x-x0=1
 
 QEMU is stopped, which has its vCPUs come out of KVM_RUN as before a sleep, and
 SLEPT.SO gives it clocks that stood still meanwhile. The CPU's own counter went
@@ -25,19 +25,30 @@ import time
 import child
 
 
+HOLD = 16                       # in what SLEPT.SO has of the host
+VCPUS = 4                       # as -smp says
+
+
+class Slow(Exception):
+    """The host took so long that what the counter did shows nothing"""
+
+
 class Machine:
-    def __init__(self, preload, path, command):
-        self.path = path
+    qemu = None
+
+    def __init__(self, preload, command):
+        # In memory, so that QEMU's clocks never wait for a disk
+        self.file = os.memfd_create("slept")
         self.slept = 0
         self.began = time.monotonic()
-        with open(path, "wb") as f:
-            f.write(bytes(16))
-        self.qemu = subprocess.Popen(
+        os.write(self.file, bytes(32))
+        Machine.qemu = self.qemu = subprocess.Popen(
             command + ["-monitor", "none", "-qmp", "stdio"],
-            env={**os.environ, "LD_PRELOAD": preload, "SLEPT": path},
+            env={**os.environ, "LD_PRELOAD": preload,
+                 "SLEPT": f"/proc/self/fd/{self.file}"},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True,
-            preexec_fn=child.goes_with_us)
+            pass_fds=[self.file], preexec_fn=child.goes_with_us)
         self.ready = threading.Event()
         self.said = []
         self.told = []          # when, by the host's clock
@@ -78,10 +89,25 @@ class Machine:
         took = time.monotonic_ns() - began
         self.slept += took
         self.stood = took / 1e9
-        with open(self.path, "r+b", buffering=0) as f:
-            f.write(struct.pack("<qq", self.slept, anew * took))
+        os.pwrite(self.file, struct.pack("<qq", self.slept, anew * took), 0)
         os.kill(self.qemu.pid, signal.SIGCONT)
         time.sleep(1.5)
+
+    def sleep_at_the_door(self, seconds):
+        """All vCPUs have looked for a sleep, and are about to go in. In truth
+        one may be, but then others look soon and get it out."""
+        self.ask("stop")
+        os.pwrite(self.file, struct.pack("<q", 1), HOLD)
+        self.ask("cont")
+        end = time.monotonic() + 20
+        while struct.unpack("<q", os.pread(self.file, 8, HOLD + 8))[0] < VCPUS:
+            assert time.monotonic() < end, "not all vCPUs go in"
+            time.sleep(0.01)
+        os.kill(self.qemu.pid, signal.SIGSTOP)
+        os.waitid(os.P_PID, self.qemu.pid, os.WSTOPPED | os.WNOWAIT)
+        time.sleep(0.05)
+        os.pwrite(self.file, bytes(8), HOLD)
+        self.sleep(seconds, False)
 
     def stop(self, seconds):
         self.stopped = time.monotonic()
@@ -103,7 +129,9 @@ class Machine:
         let it go on, and the counter is right to have them: those alone where
         it is not to step."""
         before = len(self.said)
+        began = time.monotonic()
         what()
+        slow = time.monotonic() - began - self.stood - 1.5
         limit = time.monotonic() + 20
         while True:
             # Each of the two vCPUs may be the first to see it, or both.
@@ -123,12 +151,20 @@ class Machine:
         # looked last some time before QEMU was stopped.
         least = self.stood - 0.002
         if not steps:
-            return all(step < min(least, host - self.stood + 0.1)
-                       for step, host in seen)
-        # What it did not see before that is in its step too, so the step may be
-        # longer than the stop. One that counts twice is longer by all of it.
-        return bool(seen) and all(
-            least < step < host + self.stood / 2 for step, host in seen)
+            right = all(step < min(least, host - self.stood + 0.1)
+                        for step, host in seen)
+        else:
+            # What it did not see before that is in its step too, so the step
+            # may be longer than the stop. One that counts twice is longer by
+            # all of it.
+            right = bool(seen) and all(
+                least < step < host + self.stood / 2 for step, host in seen)
+        # Then the step has in it what the vCPUs lost before the stop as well,
+        # and nobody knows how much that was. A whole one takes 0.1 s at most.
+        slow = max([slow] + [host - self.stood for _, host in seen])
+        if not right and slow > 1:
+            raise Slow(f"the host took {slow:.1f} s to stop it or let it go on")
+        return right
 
     def wrong(self):
         return [line for line in self.said if "the counter went back" in line or
@@ -146,9 +182,9 @@ def steps(machine):
 
 
 def main():
-    preload, path, command = sys.argv[1], sys.argv[2], sys.argv[3:]
+    preload, command = sys.argv[1], sys.argv[2:]
 
-    machine = Machine(preload, path, command)
+    machine = Machine(preload, command)
     stood = []
     for anew in False, True, False:
         assert machine.stepped(lambda: machine.sleep(3, anew), 0)
@@ -163,15 +199,18 @@ def main():
 
     assert machine.stepped(sleep_in_a_stop, 0)
     assert machine.stepped(lambda: machine.stop(3), 0)
+    for _ in range(3):
+        assert machine.stepped(lambda: machine.sleep_at_the_door(3), 0)
+        stood.append(machine.stood)
     assert not machine.wrong(), machine.wrong()
     found = steps(machine)
-    assert len(found) == 3, found
+    assert len(found) == 6, found
     assert all(abs(f - s) < 0.1 for f, s in zip(found, stood)), (found, stood)
     machine.end()
 
     # As it is without: a step by each of these, but where the CPU's counter
     # begins anew. It can be had while the machine runs, and given back.
-    machine = Machine(preload, path, [
+    machine = Machine(preload, [
         word.replace(",x-counter-stands=on", "") for word in command])
     assert machine.stepped(lambda: machine.stop(3), 1)
     assert machine.stepped(lambda: machine.sleep(3, False), 1)
@@ -185,12 +224,12 @@ def main():
     # A guest that is no longer the one that had it, behind the same stop:
     # nothing is taken off, or the counter would go back.
     machine.stands(True)
-    machine.sleep(1, False)
+    machine.sleep(3, False)
     machine.ask("stop")
     machine.stands(False)
     assert machine.stepped(lambda: machine.stop(3), 1)
     machine.stands(True)
-    machine.sleep(1, False)
+    machine.sleep(3, False)
     machine.ask("stop")
     machine.ready.clear()
     machine.ask("system_reset")
@@ -203,4 +242,12 @@ def main():
     machine.end()
 
 
-main()
+for tries in range(3):
+    try:
+        main()
+        break
+    except Slow as why:
+        Machine.qemu.kill()
+        print(f"sleep: once more, as {why}", flush=True)
+else:
+    sys.exit("sleep: not on such a host")

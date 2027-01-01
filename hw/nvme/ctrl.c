@@ -2887,6 +2887,7 @@ typedef struct NvmeDSMAIOCB {
     uint32_t into;      /* the blocks of the range at idx that are done */
     uint64_t slba;      /* the piece that is under way */
     uint32_t nlb;
+    BlockAcctCookie acct;
     int64_t start_ns;
 } NvmeDSMAIOCB;
 
@@ -2922,8 +2923,15 @@ static void nvme_dsm_md_cb(void *opaque, int ret)
     NvmeDSMAIOCB *iocb = opaque;
     NvmeRequest *req = iocb->req;
     NvmeNamespace *ns = req->ns;
+    BlockAcctStats *stats = blk_get_stats(ns->blkconf.blk);
     uint64_t slba = iocb->slba;
     uint32_t nlb = iocb->nlb;
+
+    if (ret < 0) {
+        block_acct_failed(stats, &iocb->acct);
+    } else {
+        block_acct_done(stats, &iocb->acct);
+    }
 
     if (ret < 0 || iocb->ret < 0 || !ns->lbaf.ms) {
         goto done;
@@ -3014,6 +3022,8 @@ next:
         iocb->idx++;
     }
 
+    block_acct_start(blk_get_stats(ns->blkconf.blk), &iocb->acct,
+                     nvme_l2b(ns, iocb->nlb), BLOCK_ACCT_UNMAP);
     iocb->aiocb = blk_aio_pdiscard(ns->blkconf.blk, offset,
                                    nvme_l2b(ns, iocb->nlb),
                                    nvme_dsm_md_cb, iocb);
@@ -3933,6 +3943,10 @@ typedef struct NvmeFlushAIOCB {
     uint32_t nsid;
     bool broadcast;
 
+    /* The namespace's part of it, from its wait for the writes on */
+    BlockAcctCookie acct;
+    BlockAcctStats *stats;
+
     /* The subsystem's writes that came before it (nvme_order_write()) */
     uint64_t order;
     /* On its namespace's waiting_flushes */
@@ -4101,6 +4115,15 @@ static void nvme_do_flush(NvmeFlushAIOCB *iocb)
     NvmeCtrl *n = nvme_ctrl(req);
     int i;
 
+    if (iocb->stats) {
+        if (iocb->ret < 0) {
+            block_acct_failed(iocb->stats, &iocb->acct);
+        } else {
+            block_acct_done(iocb->stats, &iocb->acct);
+        }
+        iocb->stats = NULL;
+    }
+
     if (iocb->ret < 0) {
         goto done;
     }
@@ -4119,6 +4142,8 @@ static void nvme_do_flush(NvmeFlushAIOCB *iocb)
         goto done;
     }
 
+    iocb->stats = blk_get_stats(iocb->ns->blkconf.blk);
+    block_acct_start(iocb->stats, &iocb->acct, 0, BLOCK_ACCT_FLUSH);
     nvme_flush_ns_cb(iocb, 0);
     return;
 
@@ -4142,6 +4167,7 @@ static uint16_t nvme_flush(NvmeCtrl *n, NvmeRequest *req)
     iocb->broadcast = (nsid == NVME_NSID_BROADCAST);
     iocb->order = n->subsys->nr_writes;
     iocb->waiting = false;
+    iocb->stats = NULL;
 
     if (!iocb->broadcast) {
         if (!nvme_nsid_valid(n, nsid)) {
